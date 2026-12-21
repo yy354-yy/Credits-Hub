@@ -1,0 +1,52 @@
+# AI Credits Hub｜Compose 模板（仅模拟模式，LIVE 默认关闭）
+# 用法见 README「Docker（模板，未实测）」；本机无 Docker，镜像未构建验证。
+services:
+  hub:
+    image: credits-hub:1.0.0
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      HUB_DB_PATH: /data/hub.db
+      HUB_KEY_FILE: /run/secrets/hub_key
+      HUB_LIVE_ENABLED: "false"
+      HUB_COOKIE_SECURE: "false"          # SSH 隧道/本地 http；配 HTTPS 反代后改 true
+      HUB_PUBLIC_ORIGIN: http://127.0.0.1:8080
+      HUB_STATIC_DIR: /app/app/static
+      HUB_LOG_LEVEL: INFO
+    secrets:
+      - hub_key
+    volumes:
+      # 相对本文件（deploy/）解析：项目根的 data 目录
+      - ../data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "10001:10001"
+    mem_limit: 768m
+    cpus: 1.5
+    pids_limit: 128
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+secrets:
+  hub_key:
+    # 相对本文件（deploy/）解析：项目根的 secrets/hub_key
+    file: ../secrets/hub_key

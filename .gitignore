@@ -1,0 +1,37 @@
+# Secrets / local data (never commit)
+secrets/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Dependencies / build caches
+backend/.venv/
+**/.venv/
+frontend/node_modules/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vite/
+
+# Test / temp artifacts
+tests/.tmp/
+.tmp-session-repair/
+tmp/
+temp/
+*.log
+build.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Credits Hub">
+  <rect width="32" height="32" rx="8" fill="#181c25" />
+  <path d="M8 12.5 16 8l8 4.5-8 4.5-8-4.5Z" fill="#91aff8" />
+  <path d="M8 16.5 16 21l8-4.5" fill="none" stroke="#91aff8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity=".72" />
+  <path d="M8 20.5 16 25l8-4.5" fill="none" stroke="#91aff8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity=".44" />
+</svg>

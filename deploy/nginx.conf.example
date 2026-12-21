@@ -1,0 +1,74 @@
+# AI Credits Hub｜Nginx 反代示例（模板，未实测）
+# 用途：宿主终止 TLS，转发到 127.0.0.1:8080；配合 HUB_COOKIE_SECURE=true 与真实 HUB_PUBLIC_ORIGIN。
+# 放到 /etc/nginx/conf.d/credits-hub.conf 并按实际域名/证书路径修改；不要直接照抄上线。
+
+limit_req_zone $binary_remote_addr zone=hub_login:10m rate=10r/m;
+
+upstream credits_hub {
+    server 127.0.0.1:8080;
+    keepalive 8;
+}
+
+server {
+    listen 80;
+    server_name credits.example.invalid;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name credits.example.invalid;
+
+    ssl_certificate     /etc/letsencrypt/live/credits.example.invalid/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/credits.example.invalid/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # 只允许管理入口（VPN/固定 IP）；按需收紧
+    # allow 203.0.113.10;
+    # deny all;
+
+    client_max_body_size 1m;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location = /api/v1/auth/login {
+        limit_req zone=hub_login burst=5 nodelay;
+        proxy_pass http://credits_hub;
+        include /etc/nginx/proxy_params;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Host $host;
+    }
+
+    # 内置网关（OpenAI/Anthropic 兼容，含 SSE 流式）：关闭缓冲并允许长连接。
+    location /v1/ {
+        proxy_pass http://credits_hub;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }
+
+    location / {
+        proxy_pass http://credits_hub;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+    }
+
+    location = /health/live {
+        proxy_pass http://credits_hub;
+        access_log off;
+    }
+}

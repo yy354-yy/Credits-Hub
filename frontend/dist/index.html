@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="description" content="AI 额度与签到管理控制台" />
+    <title>Credits Hub · AI 额度与签到控制台</title>
+    <script>
+      /* 首屏主题引导：在 CSS/JS 加载前定好 data-theme，避免明暗闪烁。
+         hub.theme-mode 是新的三态偏好；hub.theme 是旧版二态值，做一次性兼容。 */
+      (function () {
+        try {
+          var mode = localStorage.getItem('hub.theme-mode')
+          if (mode !== 'light' && mode !== 'dark' && mode !== 'system') {
+            mode = localStorage.getItem('hub.theme') === 'light' ? 'light' : 'system'
+          }
+          var dark =
+            mode === 'dark' ||
+            (mode === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches)
+          var root = document.documentElement
+          root.dataset.theme = dark ? 'dark' : 'light'
+          root.style.colorScheme = dark ? 'dark' : 'light'
+          if (localStorage.getItem('hub.density') === 'compact') {
+            root.dataset.density = 'compact'
+          }
+        } catch (error) {
+          /* 隐私模式：保留 index.html 上的默认主题 */
+        }
+      })()
+    </script>
+    <script type="module" crossorigin src="/assets/index-BQCxRDRu.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CbdJ2-Lo.css">
+  </head>
+  <body>
+    <div id="app"></div>
+  </body>
+</html>

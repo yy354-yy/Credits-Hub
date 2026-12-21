@@ -1,0 +1,417 @@
+"""芝麻（zhima_cn）登录态自动续期：定时扫描 + 网关 401/403 刷新重试。"""
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from app.core.clock import now_ts
+from app.core.ids import new_account_id
+from app.core.security import CredentialCipher
+from app.db import repositories as repo
+from app.db.connection import Database
+from app.services import credentials, gateway as lanes, keepalive, users, zhima_lane
+from tests.helpers import auth_headers, login, make_client, prepare
+
+
+def _jwt(exp: int) -> str:
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"exp": exp}).encode("utf-8")
+    ).rstrip(b"=").decode("ascii")
+    return f"eyJhbGciOiJIUzI1NiJ9.{payload}.sig"
+
+
+def _record(*, access="old-access-token", refresh="old-refresh-token", expires_in=3600):
+    return {
+        "access_token": access,
+        "uid": "13800001111",
+        "nickname": "13800001111",
+        "domain": "zhima.taiji.com.cn",
+        "kind": "SMS",
+        "expires_at": now_ts() + expires_in,
+        "refresh_token": refresh,
+        "refresh_expires_at": None,
+    }
+
+
+def _setup_zhima(settings, record: dict | None = None):
+    prepare(settings, seed=True)
+    db = Database(settings.db_path)
+    cipher = CredentialCipher.from_key_file(settings.key_file)
+    with db.write() as conn:
+        account_id = new_account_id()
+        repo.create_account(
+            conn,
+            account_id=account_id,
+            platform_id="zhima_cn",
+            label="芝麻-测试",
+            auth_status="VALID",
+            enabled=True,
+        )
+        account = repo.get_account(conn, account_id)
+        credentials.store_cli_auth(
+            conn, cipher, account=account, record=record or _record()
+        )
+        repo.update_account(conn, account_id, auth_status="VALID", enabled=1)
+        account = repo.get_account(conn, account_id)
+    return db, cipher, account
+
+
+def _refresh_transport(*, access=None, refresh="new-refresh-token", status=200, capture=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if capture is not None:
+            capture.append(request)
+        if status != 200:
+            return httpx.Response(status, json={"code": status})
+        token = access or _jwt(now_ts() + 7200)
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {"accessToken": token, "refreshToken": refresh},
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _gateway_client(settings, db: Database):
+    user_id = users.create_user(db, "zm-gw", "password123")
+    key = users.issue_key(db, user_id, "zhima-test", channels="zhima")
+    client = make_client(settings)
+    client.headers["Authorization"] = "Bearer " + key
+    return client
+
+
+class TestScheduledZhimaRefresh:
+    def test_within_24h_window_refreshes_and_rotates_tokens(self, settings, caplog):
+        new_access = _jwt(now_ts() + 7200)
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=12 * 3600))
+        capture: list[httpx.Request] = []
+        refreshed = keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=_refresh_transport(access=new_access, capture=capture),
+        )
+        assert refreshed == 1
+        assert capture and capture[0].url.path == "/agent/system/login/token/refresh"
+        assert json.loads(capture[0].content) == {"refreshToken": "old-refresh-token"}
+        with db.read() as conn:
+            loaded = credentials.load_cli_auth(conn, cipher, account)
+            row = repo.get_credential(conn, account["id"])
+            after = repo.get_account(conn, account["id"])
+            audits = repo.list_audit(conn, limit=20)
+            blob = bytes(row["ciphertext"])
+        assert loaded["access_token"] == new_access
+        assert loaded["refresh_token"] == "new-refresh-token"
+        assert int(row["version"]) == 2
+        assert after["auth_status"] == "VALID"
+        assert any(item["action"] == "auth.refresh" for item in audits)
+        assert new_access.encode() not in blob
+        assert "new-refresh-token" not in caplog.text
+        assert "old-refresh-token" not in caplog.text
+
+    def test_already_expired_with_refresh_token_refreshes(self, settings):
+        new_access = _jwt(now_ts() + 7200)
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-3600))
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=_refresh_transport(access=new_access),
+        ) == 1
+        with db.read() as conn:
+            loaded = credentials.load_cli_auth(conn, cipher, account)
+            row = repo.get_credential(conn, account["id"])
+            after = repo.get_account(conn, account["id"])
+        assert loaded["access_token"] == new_access
+        assert loaded["refresh_token"] == "new-refresh-token"
+        assert int(row["version"]) == 2
+        assert after["auth_status"] == "VALID"
+
+    def test_refresh_failure_marks_expired_with_reason_and_outbox(self, settings):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=60))
+        with db.write() as conn:
+            repo.set_setting(
+                conn,
+                "notification",
+                {"mode": "webhook", "webhook_url": "https://hooks.example/notify"},
+            )
+        settings = replace(settings, webhook_allowlist=("hooks.example",))
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=_refresh_transport(status=401),
+        ) == 0
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+            outbox = conn.execute(
+                "SELECT kind, payload_json FROM notification_outbox ORDER BY created_at DESC"
+            ).fetchall()
+            audits = repo.list_audit(conn, limit=20)
+        assert after["auth_status"] == "EXPIRED"
+        assert row is not None
+        assert probe is not None
+        assert probe["outcome"] == "AUTH_REQUIRED"
+        assert "手机号" in (probe["safe_reason"] or "")
+        assert outbox and outbox[0]["kind"] == "auth_expired"
+        assert "手机号" in outbox[0]["payload_json"]
+        assert any(
+            item["action"] == "auth.expire" and "手机号" in (item.get("safe_detail") or "")
+            for item in audits
+        )
+
+    def test_outside_24h_window_is_skipped(self, settings):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=10 * 86400))
+
+        def forbidden(request):  # pragma: no cover
+            raise AssertionError("refresh must not be called outside the window")
+
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=httpx.MockTransport(forbidden),
+        ) == 0
+        with db.read() as conn:
+            row = repo.get_credential(conn, account["id"])
+        assert int(row["version"]) == 1
+
+    def test_expired_without_refresh_token_marks_expired(self, settings):
+        db, cipher, account = _setup_zhima(
+            settings, _record(expires_in=-60, refresh=None)  # type: ignore[arg-type]
+        )
+        assert keepalive.maybe_run(db, settings, cipher, force=True) == 0
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+        assert after["auth_status"] == "EXPIRED"
+        assert probe is not None and "手机号" in (probe["safe_reason"] or "")
+
+    def test_manual_account_token_refresh_rotates_zhima_credentials(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+        monkeypatch.setattr(
+            zhima_lane,
+            "refresh",
+            lambda record, transport=None: {
+                "access_token": "new-access-token",
+                "refresh_token": "new-refresh-token",
+                "expires_at": now_ts() + 7200,
+            },
+        )
+        client = make_client(settings)
+        login(client)
+        response = client.post(
+            f"/api/v1/accounts/{account['id']}/token/refresh",
+            headers=auth_headers(client),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["refreshed"] is True
+        assert response.json()["expires_at"]
+        assert "new-access-token" not in response.text
+        assert "new-refresh-token" not in response.text
+        with db.read() as conn:
+            loaded = credentials.load_cli_auth(conn, cipher, account)
+            row = repo.get_credential(conn, account["id"])
+            after = repo.get_account(conn, account["id"])
+        assert loaded["access_token"] == "new-access-token"
+        assert loaded["refresh_token"] == "new-refresh-token"
+        assert int(row["version"]) == 2
+        assert after["auth_status"] == "VALID"
+
+    def test_manual_account_token_refresh_failure_marks_expired(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+        monkeypatch.setattr(zhima_lane, "refresh", lambda record, transport=None: None)
+        client = make_client(settings)
+        login(client)
+        response = client.post(
+            f"/api/v1/accounts/{account['id']}/token/refresh",
+            headers=auth_headers(client),
+        )
+        assert response.status_code == 409
+        assert response.json()["code"] == "AUTH_REQUIRED"
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+        assert after["auth_status"] == "EXPIRED"
+        assert row is not None and int(row["version"]) == 1
+        assert probe is not None and "手机号" in (probe["safe_reason"] or "")
+
+
+def _ok_chat(token, body):
+    return (
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "model": "deepseek-v4.1-flash",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        },
+        {"prompt_tokens": 3, "completion_tokens": 2},
+    )
+
+
+class TestGatewayZhimaRefreshRetry:
+    def test_401_refreshes_persists_and_retries_success(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+        seen: list[str] = []
+
+        def fake_chat(token, body):
+            seen.append(token)
+            if token == "old-access-token":
+                raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+            return _ok_chat(token, body)
+
+        monkeypatch.setattr(zhima_lane, "chat", fake_chat)
+        monkeypatch.setattr(
+            zhima_lane,
+            "refresh",
+            lambda record: {
+                "access_token": "new-access-token",
+                "refresh_token": "new-refresh-token",
+                "uid": record.get("uid"),
+                "nickname": record.get("nickname"),
+                "domain": record.get("domain"),
+                "kind": record.get("kind"),
+                "expires_at": now_ts() + 7200,
+            },
+        )
+        with _gateway_client(settings, db) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "zhima/deepseek-v4.1-flash",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["message"]["content"] == "ok"
+        assert seen == ["old-access-token", "new-access-token"]
+        with db.read() as conn:
+            loaded = credentials.load_cli_auth(conn, cipher, account)
+            row = repo.get_credential(conn, account["id"])
+            after = repo.get_account(conn, account["id"])
+        assert loaded["access_token"] == "new-access-token"
+        assert loaded["refresh_token"] == "new-refresh-token"
+        assert int(row["version"]) == 2
+        assert after["auth_status"] == "VALID"
+
+    def test_retry_still_401_reports_auth_required_and_expires_account(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+        seen: list[str] = []
+
+        def fake_chat(token, body):
+            seen.append(token)
+            raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+
+        monkeypatch.setattr(zhima_lane, "chat", fake_chat)
+        monkeypatch.setattr(
+            zhima_lane,
+            "refresh",
+            lambda record, transport=None: {
+                "access_token": "new-access-token",
+                "refresh_token": "new-refresh-token",
+                "expires_at": now_ts() + 7200,
+            },
+        )
+        with _gateway_client(settings, db) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "zhima/deepseek-v4.1-flash",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        assert response.status_code == 401
+        assert response.json()["error"]["type"] == "AUTH_REQUIRED"
+        assert "手机号" in response.json()["error"]["message"]
+        assert seen == ["old-access-token", "new-access-token"]
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+        assert after["auth_status"] == "EXPIRED"
+        assert int(row["version"]) == 2
+        assert probe is not None and probe["outcome"] == "AUTH_REQUIRED"
+        assert "手机号" in (probe["safe_reason"] or "")
+
+    def test_refresh_failure_on_401_reports_auth_required(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+
+        def fake_chat(token, body):
+            raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+
+        monkeypatch.setattr(zhima_lane, "chat", fake_chat)
+        monkeypatch.setattr(zhima_lane, "refresh", lambda record, transport=None: None)
+        with _gateway_client(settings, db) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "zhima/deepseek-v4.1-flash",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        assert response.status_code == 401
+        assert response.json()["error"]["type"] == "AUTH_REQUIRED"
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+        assert after["auth_status"] == "EXPIRED"
+        assert int(row["version"]) == 1
+
+    def test_stream_401_refreshes_and_retries_success(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+        seen: list[str] = []
+
+        def fake_stream(token, body):
+            seen.append(token)
+            if token == "old-access-token":
+                raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+        monkeypatch.setattr(zhima_lane, "stream", fake_stream)
+        monkeypatch.setattr(
+            zhima_lane,
+            "refresh",
+            lambda record, transport=None: {
+                "access_token": "new-access-token",
+                "refresh_token": "new-refresh-token",
+                "expires_at": now_ts() + 7200,
+            },
+        )
+        with _gateway_client(settings, db) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "zhima/deepseek-v4.1-flash",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        assert response.status_code == 200, response.text
+        assert "ok" in response.text
+        assert seen == ["old-access-token", "new-access-token"]
+        with db.read() as conn:
+            loaded = credentials.load_cli_auth(conn, cipher, account)
+            row = repo.get_credential(conn, account["id"])
+        assert loaded["access_token"] == "new-access-token"
+        assert int(row["version"]) == 2

@@ -1,0 +1,9 @@
+# Development / test dependencies (install with requirements.txt).
+-r requirements.txt
+pytest==9.2.0
+pytest-timeout==2.4.0
+
+# M10 browser authorization helper only (tools/auth_helper.py); the backend
+# runtime never imports it. It drives the locally installed Edge via
+# channel="msedge", so no browser download is required.
+playwright>=1.49,<2

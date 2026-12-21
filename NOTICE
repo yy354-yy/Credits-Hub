@@ -1,0 +1,52 @@
+# NOTICE
+
+本项目的 WorkBuddy（CodeBuddy）登录授权与 Token 续期流程，移植并改编自以下开源项目：
+
+- 项目：workbuddy-checkin
+- 作者：Maquer
+- 地址：https://github.com/Maquer/workbuddy-checkin
+- 许可证：MIT（全文副本见 `dispatch/reference/workbuddy-checkin/LICENSE`）
+
+移植范围：官方授权 state 获取、授权状态轮询、账号信息获取、refreshToken 续期、会话失效判定（错误码 12153 与 Offline user session not found）、CN / Global 域名选择与请求头构造。
+
+适配说明：参考实现以 JSON 文件保存凭据、由命令行脚本完成登录；本项目将其适配为服务端后台轮询、凭据按账号加密存入 SQLite、通知走 outbox，协议细节保持与参考实现一致。参考源码副本仅作移植依据保存在 `dispatch/reference/`，不参与构建。
+
+MIT 许可证要求保留的版权与许可声明：
+
+```
+MIT License
+
+Copyright (c) 2026 Maquer
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## 其他参考实现（只用协议事实，未复制代码）
+
+TRAE CN / Qoder CN / MiniMax Code 的接口路径、请求头、字段语义与错误码，参考了下列公开实现。这些平台协议本身不受版权保护，代码**未**复制：本项目适配器按本仓库的 `httpx` 封装独立实现，仅把端点与字段名当事实使用。
+
+| 项目 | 作者 | 地址 | 许可证 | 使用方式 |
+|---|---|---|---|---|
+| AutoCredit | Origin-XiChen | https://github.com/Origin-XiChen/AutoCredit | **GPL-3.0** | 仅阅读协议行为；因其为强传染许可，**未复制任何代码** |
+| agent-checkin-automation | canyexuanfan | https://github.com/canyexuanfan/agent-checkin-automation | MIT | 参考 MiniMax 签到/额度接口与 OAuth 刷新流程 |
+| wrong-notebook | margrop | https://github.com/margrop/wrong-notebook | MIT | M21g 参考 MiniMax Code 设备码（PKCE）、token 轮换、签到状态/领取与积分字段；只取协议事实，代码为本项目独立实现 |
+| dsh-get-it-for-free | hulibuld | https://github.com/hulibuld/dsh-get-it-for-free | MIT | 参考 Qoder campaigns/usage/claim 语义与 TRAE DeviceProof 续期要求 |
+
+如后续直接移植上述 MIT 项目中的代码片段，将在此处补充对应的版权行与移植范围；GPL-3.0 项目不会出现代码移植。
+

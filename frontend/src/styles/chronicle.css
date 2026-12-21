@@ -1,0 +1,356 @@
+/* ---------------------------------------------------------------------------
+   Chronicle 通用样式：页面工具条、二级导航、表单栅格与轻量动效。
+   只放跨页面复用的类；单页专属样式留在各自 SFC 的 scoped 块里。
+   颜色一律走 tokens.css 的语义令牌，明暗主题自动跟随。
+--------------------------------------------------------------------------- */
+
+.ui-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap-3);
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+  box-shadow: var(--surface-shadow);
+}
+
+.ui-toolbar__group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ui-toolbar__group--grow {
+  flex: 1 1 240px;
+}
+
+.ui-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ui-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease),
+    border-color var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
+
+.ui-chip:hover {
+  background: var(--secondary);
+  color: var(--text);
+}
+
+.ui-chip:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.ui-chip.is-active {
+  border-color: color-mix(in oklch, var(--primary) 42%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ui-chip__count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+
+.ui-subnav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ui-subnav__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
+
+.ui-subnav__link:hover {
+  color: var(--text);
+  background: color-mix(in oklch, var(--card) 60%, transparent);
+  text-decoration: none;
+}
+
+.ui-subnav__link.is-active {
+  background: var(--card);
+  color: var(--text);
+  box-shadow: var(--surface-shadow);
+}
+
+.ui-subnav__link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
+}
+
+.ui-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--gap-4);
+}
+
+.ui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ui-label {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.ui-hint {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ui-error {
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ui-section-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.ui-section-title__hint {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.ui-divider {
+  height: 1px;
+  border: 0;
+  margin: var(--gap-4) 0;
+  background: var(--border);
+}
+
+.ui-code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--secondary);
+  color: var(--text-secondary);
+}
+
+.ui-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: var(--gap-4);
+  align-items: start;
+}
+
+.ui-danger-zone {
+  border: 1px solid color-mix(in oklch, var(--danger) 38%, var(--border));
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  background: color-mix(in oklch, var(--tone-danger-bg) 55%, var(--card));
+}
+
+.ui-danger-zone__title {
+  color: var(--danger);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.ui-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-4);
+  min-width: 0;
+}
+
+.ui-stack--sm {
+  gap: var(--gap-2);
+}
+
+.ui-row {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ui-row--between {
+  justify-content: space-between;
+}
+
+.ui-muted {
+  color: var(--muted);
+}
+
+.ui-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* 入场：只用于弹层/抽屉遮罩之外的小范围出现 */
+@keyframes ui-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ui-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ui-animate-in {
+  animation: ui-rise-in var(--motion) var(--motion-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-animate-in {
+    animation: none;
+  }
+}
+
+@media (max-width: 1023px) {
+  .ui-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .ui-toolbar {
+    align-items: stretch;
+  }
+
+  .ui-toolbar__group--grow {
+    flex-basis: 100%;
+  }
+}
+
+/* Chronicle inset layout */
+html[data-theme='light'] {
+  --sidebar: #edf2f8;
+  --background: #f5f8fb;
+  --card: #fcfdff;
+  --border: #dce2ea;
+  --primary: #235bdd;
+  --sidebar-accent: #e1e8f2;
+}
+html[data-theme] {
+  --surface-shadow: 0 1px 2px rgb(15 23 42 / 4%);
+  --topbar: var(--background);
+}
+#app .app-shell { background: var(--sidebar); }
+#app .app-main { background: var(--background); }
+@media (min-width: 1024px) {
+  #app .app-main {
+    margin: 8px 8px 8px 0;
+    border-radius: 16px;
+    box-shadow: 0 1px 4px rgb(15 23 42 / 9%);
+    overflow: clip;
+  }
+  #app .sidebar { border-right: 0; padding: 20px 16px 14px; }
+  #app .app-shell.is-collapsed .sidebar { padding-inline: 8px; }
+  #app .topbar { padding-inline: 20px; }
+  #app .app-scroll { padding: 26px; }
+  #app .topbar__search { width: clamp(200px, 18vw, 280px); }
+}
+.sidebar .nav-item.is-active { color: var(--foreground); font-weight: 550; }
+.sidebar .nav-item.is-active::before { display: none; }
+.sidebar .nav-item { border-radius: 8px; min-height: 34px; }
+.sidebar .workspace, .sidebar .user-card { background: transparent; border-color: transparent; box-shadow: none; }
+.sidebar .brand__mark { background: var(--primary); color: var(--primary-foreground); border-radius: 10px; }
+.page .chronicle-page-header__text { display: flex; flex-direction: column; gap: 5px; }
+.page .chronicle-page-header__eyebrow { order: 1; text-transform: none; letter-spacing: 0; color: var(--muted); font-size: 13px; }
+.page .chronicle-page-header__title { font-size: clamp(21px, 2vw, 26px); line-height: 1.35; font-weight: 600; }
+.app-main .page { gap: 20px; }
+.page :is(.card, .ui-card, .chronicle-stat, .provider-card, .account-card) {
+  border-radius: 18px;
+  box-shadow: var(--surface-shadow);
+}
+.page .chronicle-stat__head { justify-content: flex-start; gap: 8px; }
+.page .chronicle-stat__head .stat-icon { order: -1; background: transparent; width: auto; height: auto; }
+.page .chronicle-stat__label { font-size: 14px; color: var(--foreground); }
+.page .chronicle-stat__value { letter-spacing: -.03em; font-weight: 600; }
+.page .btn { border-radius: 9px; }
+.page .btn--primary, .login .login__submit { box-shadow: 0 2px 4px color-mix(in srgb, var(--primary) 18%, transparent); }
+.page .ui-toolbar { border-radius: 14px; }
+.page table th { background: var(--background); font-weight: 500; color: var(--muted); }
+.page table tbody tr:hover { background: var(--surface-subtle); }
+.login .login__aside { background: var(--sidebar); }
+.login .login__aside::after { display: none; }
+.login .login__card { border-radius: 20px; padding: clamp(20px, 3vw, 34px); box-shadow: var(--surface-shadow); }
+.login .login__mark { background: var(--primary); color: var(--primary-foreground); }
+.login .login__headline { font-size: clamp(26px, 2.8vw, 40px); text-wrap: balance; }
+@media (max-width: 767px) {
+  .app-main .page { gap: 14px; }
+  .page .card, .page .chronicle-stat { padding: 15px; border-radius: 14px; }
+}

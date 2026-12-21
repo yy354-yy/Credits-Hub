@@ -1,0 +1,18 @@
+[Unit]
+Description=AI Credits Hub (Docker container ai-credits-hub)
+Documentation=file:///opt/ai-credits-hub/README.md
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker start -a ai-credits-hub
+ExecStop=/usr/bin/docker stop -t 30 ai-credits-hub
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
