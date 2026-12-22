@@ -605,12 +605,18 @@ watch(
   margin-inline: auto;
 }
 
-.sidebar--collapsed .nav-group__title {
+.sidebar--collapsed .sidebar__brand-row,
+.sidebar--collapsed .sidebar__collapse,
+.sidebar--collapsed .user-card--mini {
+  padding-inline: 0;
+}
+
+.sidebar--collapsed .nav-group + .nav-group::before {
+  content: '';
+  display: block;
   height: 1px;
-  margin: 12px 4px 8px;
-  padding: 0;
+  margin: 0 4px 8px;
   background: var(--sidebar-border, var(--border));
-  color: transparent;
 }
 
 .sidebar--collapsed .nav-item {
