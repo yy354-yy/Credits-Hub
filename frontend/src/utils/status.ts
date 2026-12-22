@@ -235,18 +235,28 @@ export interface ExpiryHint {
 
 const EXPIRY_WARNING_MS = 72 * 3_600_000
 
-/** expires_at 的展示文案：过期/临近过期/有效期中。只用于已授权通道。 */
+/**
+ * expires_at 的展示文案：过期/临近过期/有效期中。只用于已授权通道。
+ * 当后端确认凭据健康且会自动续期时，展示自动续期状态而不是持续催促人工登录；
+ * 真正过期或自动续期失败（调用方传入 autoRefresh=false）时仍保留过期/异常提示。
+ */
 export function authorizationExpiry(
   expiresAt: string | null | undefined,
   now: number = Date.now(),
+  autoRefresh = false,
 ): ExpiryHint | null {
-  if (!expiresAt) return null
+  if (!expiresAt) {
+    return autoRefresh ? { tone: 'muted', text: '登录态自动续期' } : null
+  }
   const time = new Date(expiresAt).getTime()
   if (Number.isNaN(time)) return null
   const at = formatDateTime(expiresAt)
   const diff = time - now
   if (diff <= 0) {
     return { tone: 'danger', text: `登录态已过期（${at}），请重新登录` }
+  }
+  if (autoRefresh) {
+    return { tone: 'muted', text: `登录态自动续期（当前有效期至 ${at}）` }
   }
   if (diff <= EXPIRY_WARNING_MS) {
     const hours = Math.max(1, Math.ceil(diff / 3_600_000))

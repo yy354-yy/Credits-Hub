@@ -285,7 +285,7 @@ class HubScheduler:
     def outbox_scan(self) -> None:
         if self.stopping.is_set():
             return
-        outbox.process_due(self.db, self.settings)
+        outbox.process_due(self.db, self.settings, cipher=self.cipher)
 
     def auth_scan(self) -> None:
         if self.stopping.is_set():

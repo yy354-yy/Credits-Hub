@@ -298,6 +298,66 @@ REAL_PLATFORM_IDS = tuple(
 )
 
 
+# Providers whose upstream channel is exposed by the Hub API gateway (proxyable).
+# workbuddy_cn is deliberately excluded: the owner asked channel status to hide
+# workbuddy-style lanes that must not be resold through the gateway. The lane
+# implementation itself stays in services/gateway.py for existing key routing,
+# but it is no longer advertised by the channel-status surface or put in the
+# forwardable category.
+PROXYABLE_PLATFORM_IDS = frozenset({"minimax_cn", "trae_cn", "zhima_cn"})
+
+# "可转发" category: providers that can check in AND whose channel the API
+# gateway can proxy. Derived from capabilities so a newly added proxyable
+# provider automatically enters the category once it advertises CHECKIN_CLAIM.
+FORWARDABLE_PLATFORM_IDS = frozenset(
+    platform["platform_id"]
+    for platform in PLATFORMS
+    if platform["platform_id"] in PROXYABLE_PLATFORM_IDS
+    and "CHECKIN_CLAIM" in platform["capabilities"]
+)
+
+
+def is_proxyable(platform_id: str) -> bool:
+    return platform_id in PROXYABLE_PLATFORM_IDS
+
+
+def is_forwardable(platform_id: str) -> bool:
+    return platform_id in FORWARDABLE_PLATFORM_IDS
+
+
+def platform_category(
+    platform_id: str,
+    *,
+    capabilities: set[str] | list[str] | tuple[str, ...] | None = None,
+    manual_only: bool | None = None,
+    forwardable: bool | None = None,
+) -> str:
+    """Classify a provider for the console: forwardable/checkin_only/manual_only/other."""
+    platform = PLATFORM_BY_ID.get(platform_id)
+    caps = set(
+        capabilities
+        if capabilities is not None
+        else (platform["capabilities"] if platform else ())
+    )
+    manual = (
+        manual_only
+        if manual_only is not None
+        else bool(platform and platform["manual_only"])
+    )
+    can_forward = (
+        forwardable
+        if forwardable is not None
+        else is_forwardable(platform_id)
+    )
+    if can_forward:
+        return "forwardable"
+    if manual or "MANUAL_ONLY" in caps:
+        return "manual_only"
+    if caps & {"CHECKIN_STATUS", "CHECKIN_CLAIM"}:
+        return "checkin_only"
+    return "other"
+
+
 def disabled_reason(platform_id: str) -> str:
     platform = PLATFORM_BY_ID.get(platform_id)
     return platform["disabled_reason"] if platform else NOT_INTEGRATED_REASON
@@ -343,6 +403,7 @@ def manifest_rows(now: int) -> list[dict]:
                 "login_methods_json": _json_list(platform["login_methods"]),
                 "live_enabled": 0,
                 "manual_only": 1 if platform["manual_only"] else 0,
+                "forwardable": 1 if platform["platform_id"] in FORWARDABLE_PLATFORM_IDS else 0,
                 "updated_at": now,
             }
         )

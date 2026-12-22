@@ -252,7 +252,28 @@ export function buildAccountVM(account: Account, ctx: AccountVmContext): Account
   const scheduleEnabled = schedule?.enabled ?? false
   const manualOnly = platform?.manual_only === true
   const platformId = account.platform_id
-  const expiry = authorizationExpiry(status?.expires_at)
+  // 只有后端明确标记健康可自动续期、账号仍是已授权状态、且没有待处理的
+  // AUTH_REQUIRED 探针结果时，才把临期文案降级为“自动续期”。
+  const autoRefresh =
+    status?.auto_refresh === true &&
+    authState === 'ACTIVE' &&
+    status?.last_probe_result?.outcome !== 'AUTH_REQUIRED'
+  const baseExpiry = authorizationExpiry(status?.expires_at, Date.now(), autoRefresh)
+  // 凭据已被后端判为失效/需重新授权时，即使旧 expires_at 还在未来，
+  // 也不能继续展示“将在 N 小时后过期”的温和提醒。
+  const expiry =
+    authState === 'REAUTH_REQUIRED'
+      ? {
+          tone: 'danger' as const,
+          text:
+            baseExpiry?.tone === 'danger'
+              ? baseExpiry.text
+              : '登录态已失效，请重新登录',
+        }
+      : baseExpiry
+  const probeReason = status?.last_probe_result?.safe_reason
+  const authHint =
+    authState === 'REAUTH_REQUIRED' && probeReason ? probeReason : authMeta.hint ?? null
   const authMode = authorizationModeDisplay(status?.mode ?? status?.format ?? null)
   const reward = job?.result?.reward ?? null
 
@@ -301,7 +322,7 @@ export function buildAccountVM(account: Account, ctx: AccountVmContext): Account
     authLabel: authMeta.label,
     authTone: authMeta.tone,
     authIcon: authMeta.icon,
-    authHint: authMeta.hint ?? null,
+    authHint,
     authMode,
     authExpiry: expiry?.text ?? null,
     authExpiryTone: expiry?.tone ?? 'muted',

@@ -5,7 +5,13 @@ import json
 from typing import Any
 
 from ..core.clock import next_schedule_run, to_iso
-from ..adapters.manifest import REAL_PLATFORM_IDS, disabled_reason, login_methods
+from ..adapters.manifest import (
+    REAL_PLATFORM_IDS,
+    disabled_reason,
+    is_forwardable,
+    login_methods,
+    platform_category,
+)
 
 
 def platform_out(row: dict, account_count: int) -> dict[str, Any]:
@@ -23,6 +29,13 @@ def platform_out(row: dict, account_count: int) -> dict[str, Any]:
         methods = []
     if integrated and not methods:
         methods = login_methods(row["id"])
+    forwardable = bool(row.get("forwardable")) or is_forwardable(row["id"])
+    category = platform_category(
+        row["id"],
+        capabilities=capabilities,
+        manual_only=bool(row["manual_only"]),
+        forwardable=forwardable,
+    )
     return {
         "platform_id": row["id"],
         "display_name": row["display_name"],
@@ -35,6 +48,9 @@ def platform_out(row: dict, account_count: int) -> dict[str, Any]:
         "login_methods": methods,
         "live_enabled": bool(row["live_enabled"]) and integrated,
         "manual_only": bool(row["manual_only"]),
+        "forwardable": forwardable,
+        "categories": ["forwardable"] if forwardable else [],
+        "category": category,
         "account_count": account_count,
         "disabled_reason": disabled_reason(row["id"]),
     }

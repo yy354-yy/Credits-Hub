@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildAccountVM, authStateOf, type AccountVmContext } from '../src/utils/accountVm'
 import type { Account, AuthorizationStatus, BalanceView, Job, Platform, Schedule } from '../src/api/types'
 
@@ -287,5 +287,100 @@ describe('buildAccountVM', () => {
     )
     expect(noCheckin.showCheckin).toBe(false)
     expect(noCheckin.showBalance).toBe(true)
+  })
+
+  describe('授权到期提示与自动续期', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    const zhimaPlatform = () =>
+      platform({ platform_id: 'zhima_cn', display_name: '芝麻 Copilot', capabilities: ['VALIDATE'] })
+    const zhimaAccount = (overrides: Partial<Account> = {}) =>
+      account({ platform_id: 'zhima_cn', capabilities: ['VALIDATE'], ...overrides })
+
+    it('短有效期但可自动续期：显示自动续期而不是人工登录告警', () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-12-22T10:00:00Z'))
+      const vm = buildAccountVM(
+        zhimaAccount(),
+        context({
+          platform: zhimaPlatform(),
+          status: status({
+            auto_refresh: true,
+            expires_at: '2026-12-23T09:40:00Z',
+          }),
+        }),
+      )
+      expect(vm.authState).toBe('ACTIVE')
+      expect(vm.authExpiry).toContain('自动续期')
+      expect(vm.authExpiryTone).toBe('muted')
+      expect(vm.attention).toBe(false)
+    })
+
+    it('刷新失败/凭据失效：保留需重新授权与异常提示', () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-12-22T10:00:00Z'))
+      const vm = buildAccountVM(
+        zhimaAccount({ auth_status: 'EXPIRED' }),
+        context({
+          platform: zhimaPlatform(),
+          status: status({
+            auth_status: 'EXPIRED',
+            auto_refresh: false,
+            expires_at: '2026-12-23T09:40:00Z',
+            last_probe_result: {
+              outcome: 'AUTH_REQUIRED',
+              http_status: 401,
+              safe_reason: '芝麻登录态续期失败，请重新用手机号登录',
+            },
+          }),
+        }),
+      )
+      expect(vm.authState).toBe('REAUTH_REQUIRED')
+      expect(vm.authLabel).toBe('需重新授权')
+      expect(vm.attention).toBe(true)
+      expect(vm.authExpiryTone).toBe('danger')
+      expect(vm.authExpiry).toContain('失效')
+      expect(vm.authHint).toContain('手机号')
+    })
+
+    it('不可自动续期：过期后必须重新登录', () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-12-22T10:00:00Z'))
+      const vm = buildAccountVM(
+        zhimaAccount({ auth_status: 'EXPIRED' }),
+        context({
+          platform: zhimaPlatform(),
+          status: status({
+            auth_status: 'EXPIRED',
+            auto_refresh: false,
+            expires_at: '2026-12-22T09:00:00Z',
+          }),
+        }),
+      )
+      expect(vm.authState).toBe('REAUTH_REQUIRED')
+      expect(vm.attention).toBe(true)
+      expect(vm.authExpiryTone).toBe('danger')
+      expect(vm.authExpiry).toContain('请重新登录')
+    })
+
+    it('其他渠道未标记自动续期时保持原有临期警告', () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-12-22T10:00:00Z'))
+      const vm = buildAccountVM(
+        account({ platform_id: 'workbuddy_cn' }),
+        context({
+          platform: platform({ platform_id: 'workbuddy_cn' }),
+          status: status({
+            auto_refresh: false,
+            expires_at: '2026-12-22T12:00:00Z',
+          }),
+        }),
+      )
+      expect(vm.authState).toBe('ACTIVE')
+      expect(vm.authExpiryTone).toBe('warning')
+      expect(vm.authExpiry).toContain('登录态将在约 2 小时后过期')
+    })
   })
 })

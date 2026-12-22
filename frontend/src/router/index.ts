@@ -102,6 +102,16 @@ const router = createRouter({
       },
     },
     {
+      path: '/announcements',
+      name: 'announcements',
+      component: () => import('@/views/AnnouncementsView.vue'),
+      meta: {
+        title: '系统公告',
+        adminOnly: true,
+        breadcrumb: [{ label: '系统' }, { label: '系统公告' }],
+      },
+    },
+    {
       path: '/schedule',
       name: 'schedule',
       component: () => import('@/views/CheckinConfigView.vue'),

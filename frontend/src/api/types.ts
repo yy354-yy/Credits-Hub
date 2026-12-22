@@ -128,6 +128,10 @@ export interface Platform {
   manual_only: boolean
   account_count: number
   disabled_reason: string | null
+  /** 可转发分类：可签到且 API 网关可代理。 */
+  forwardable?: boolean
+  /** 供应商分类：可转发 / 仅签到 / 仅人工 / 其他。 */
+  category?: 'forwardable' | 'checkin_only' | 'manual_only' | 'other' | string
 }
 
 export interface Account {
@@ -342,6 +346,83 @@ export interface TestNotificationResponse {
   outbox_id: string
 }
 
+/* --------------------------------------------------------------------------- */
+/* 系统公告（/announcements）与外部通知渠道（/notifications/channels）             */
+/* --------------------------------------------------------------------------- */
+
+export type AnnouncementLevel = 'info' | 'warning' | 'critical'
+export type AnnouncementStatus = 'draft' | 'published' | 'offline'
+
+export interface Announcement {
+  id: number | string
+  title: string
+  body: string
+  level: AnnouncementLevel
+  pinned: boolean
+  status: AnnouncementStatus
+  published_at: string | null
+  expires_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface AnnouncementPayload {
+  title: string
+  body: string
+  level?: AnnouncementLevel
+  pinned?: boolean
+  expires_at?: string | null
+  /** 可选定时发布时间（ISO 时间）；到期后才进入 /announcements/active。 */
+  publish_at?: string | null
+}
+
+export type NotificationChannelType = 'feishu' | 'wechat' | 'email' | 'webhook'
+
+export type NotificationEvent =
+  | 'announcement.published'
+  | 'checkin.failed'
+  | 'balance.low'
+  | 'auth.expired'
+  | 'test'
+
+export interface NotificationChannelConfig {
+  webhook_url?: string
+  has_webhook_url?: boolean
+  smtp_host?: string
+  smtp_port?: number
+  smtp_username?: string
+  smtp_password?: string
+  has_smtp_password?: boolean
+  from_addr?: string
+  to_addrs?: string[]
+  use_tls?: boolean
+  [key: string]: unknown
+}
+
+export interface NotificationChannel {
+  id: number | string
+  channel: NotificationChannelType
+  name: string
+  enabled: boolean
+  events: string[]
+  config: NotificationChannelConfig
+  created_at?: string | number
+  updated_at?: string | number
+}
+
+export interface NotificationChannelsResponse {
+  items: NotificationChannel[]
+  events: string[]
+}
+
+export interface NotificationChannelPayload {
+  channel: NotificationChannelType
+  name: string
+  enabled?: boolean
+  config: NotificationChannelConfig
+  events?: string[]
+}
+
 export interface HealthReady {
   status: 'ready' | 'degraded'
   schema_version?: number
@@ -362,6 +443,8 @@ export interface AuthorizationStatus {
   mode?: AuthorizationMode | null
   external_account?: ExternalAccount | null
   expires_at?: string | null
+  /** 后端确认该凭据健康且可由调度器自动续期（目前仅芝麻通道）。 */
+  auto_refresh?: boolean
   last_probe_result?: ProbeResult | null
   last_probe_at?: string | null
   /** v1 旧字段：后端未升级时仍可能返回，仅作兼容，不用于推断 mode。 */
@@ -389,6 +472,21 @@ export interface AccountFilters {
   status?: string
   cursor?: string
   limit?: number
+  /** 传入 platform 时后端额外返回 groups 分组。 */
+  groupBy?: 'platform'
+}
+
+export interface AccountGroup {
+  platform_id: string
+  display_name: string
+  count: number
+  items: Account[]
+  /** 后端兼容字段，可按需使用。 */
+  region?: string
+  unit?: string
+  forwardable?: boolean
+  account_count?: number
+  accounts?: Account[]
 }
 
 export interface JobFilters {
@@ -455,18 +553,20 @@ export interface GatewayPoolAccount {
   last_used: number | null
 }
 
-/** 一条通道当前能不能真的调：accounts=0 表示还没有可用账号。 */
+export type GatewayModelsStatus = 'upstream' | 'cached' | 'static' | 'unavailable'
+
+/**
+ * GET /gateway/channels 的通道项。
+ * 后端已只返回「可代理且当前可用」的通道；不再返回账号池明细。
+ */
 export interface GatewayChannel {
-  forwarding_blocked?: boolean
-  available?: boolean
   channel: string
   title: string
   platform_id: string
+  available?: boolean
   models: string[]
-  accounts: number
-  /** 账号数 > 1 时网关会按「最久没用」轮转，并在失败时切换。 */
-  balanced?: boolean
-  pool?: GatewayPoolAccount[]
+  models_status?: GatewayModelsStatus | string
+  models_error?: string | null
 }
 
 export interface GatewayUsageRow {

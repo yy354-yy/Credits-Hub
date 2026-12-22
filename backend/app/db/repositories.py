@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any
 
 from ..core.clock import now_ts
-from ..core.ids import new_intent_id, new_outbox_id
+from ..core.ids import new_announcement_id, new_channel_id, new_intent_id, new_outbox_id
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -124,17 +124,25 @@ def get_platform(conn: sqlite3.Connection, platform_id: str) -> dict[str, Any] |
 
 
 def upsert_platform(conn: sqlite3.Connection, platform: dict[str, Any]) -> None:
+    values = {
+        "login_methods_json": "[]",
+        "forwardable": 0,
+        **platform,
+    }
     conn.execute(
         "INSERT INTO platforms(id, display_name, region, unit, contract_version, evidence, "
-        "approval_ref, capability_json, live_enabled, manual_only, updated_at) "
+        "approval_ref, capability_json, login_methods_json, live_enabled, manual_only, "
+        "forwardable, updated_at) "
         "VALUES (:id, :display_name, :region, :unit, :contract_version, :evidence, "
-        ":approval_ref, :capability_json, :live_enabled, :manual_only, :updated_at) "
+        ":approval_ref, :capability_json, :login_methods_json, :live_enabled, :manual_only, "
+        ":forwardable, :updated_at) "
         "ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, region=excluded.region, "
         "unit=excluded.unit, contract_version=excluded.contract_version, evidence=excluded.evidence, "
         "approval_ref=excluded.approval_ref, capability_json=excluded.capability_json, "
+        "login_methods_json=excluded.login_methods_json, "
         "live_enabled=excluded.live_enabled, manual_only=excluded.manual_only, "
-        "updated_at=excluded.updated_at",
-        platform,
+        "forwardable=excluded.forwardable, updated_at=excluded.updated_at",
+        values,
     )
 
 
@@ -1072,6 +1080,254 @@ def get_outbox(conn: sqlite3.Connection, outbox_id: str) -> dict[str, Any] | Non
     return row_to_dict(
         conn.execute("SELECT * FROM notification_outbox WHERE id=?", (outbox_id,)).fetchone()
     )
+
+
+def list_notification_outbox(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 50,
+    state: str | None = None,
+) -> list[dict[str, Any]]:
+    clauses = []
+    params: list[Any] = []
+    if state:
+        clauses.append("state=?")
+        params.append(state)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    rows = conn.execute(
+        "SELECT * FROM notification_outbox" + where + " ORDER BY created_at DESC, id DESC LIMIT ?",
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# --------------------------------------------------------------------------- #
+# announcements
+# --------------------------------------------------------------------------- #
+def create_announcement(
+    conn: sqlite3.Connection,
+    *,
+    title: str,
+    body: str,
+    level: str = "info",
+    pinned: bool = False,
+    publish_at: int | None = None,
+    expires_at: int | None = None,
+) -> str:
+    announcement_id = new_announcement_id()
+    ts = now_ts()
+    conn.execute(
+        "INSERT INTO announcements(id, title, body, level, pinned, status, publish_at, "
+        "published_at, expires_at, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, 'draft', ?, NULL, ?, ?, ?)",
+        (
+            announcement_id,
+            title,
+            body,
+            level,
+            1 if pinned else 0,
+            publish_at,
+            expires_at,
+            ts,
+            ts,
+        ),
+    )
+    return announcement_id
+
+
+def get_announcement(conn: sqlite3.Connection, announcement_id: str) -> dict[str, Any] | None:
+    return row_to_dict(
+        conn.execute("SELECT * FROM announcements WHERE id=?", (announcement_id,)).fetchone()
+    )
+
+
+def list_announcements(
+    conn: sqlite3.Connection,
+    *,
+    status: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    clauses = []
+    params: list[Any] = []
+    if status:
+        clauses.append("LOWER(status)=?")
+        params.append(status.lower())
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.extend([limit, offset])
+    rows = conn.execute(
+        "SELECT * FROM announcements" + where
+        + " ORDER BY pinned DESC, created_at DESC, id DESC LIMIT ? OFFSET ?",
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def count_announcements(conn: sqlite3.Connection, *, status: str | None = None) -> int:
+    clauses = []
+    params: list[Any] = []
+    if status:
+        clauses.append("LOWER(status)=?")
+        params.append(status.lower())
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return int(
+        conn.execute("SELECT COUNT(*) FROM announcements" + where, params).fetchone()[0]
+    )
+
+
+def update_announcement(
+    conn: sqlite3.Connection, announcement_id: str, **fields: Any
+) -> bool:
+    allowed = {"title", "body", "level", "pinned", "publish_at", "expires_at"}
+    sets = []
+    params: list[Any] = []
+    for key, value in fields.items():
+        if key not in allowed:
+            continue
+        sets.append(f"{key}=?")
+        params.append(int(value) if isinstance(value, bool) else value)
+    if not sets:
+        return False
+    sets.append("updated_at=?")
+    params.append(now_ts())
+    params.append(announcement_id)
+    cursor = conn.execute(
+        "UPDATE announcements SET " + ", ".join(sets) + " WHERE id=?", params
+    )
+    return cursor.rowcount > 0
+
+
+def publish_announcement(conn: sqlite3.Connection, announcement_id: str) -> bool:
+    ts = now_ts()
+    cursor = conn.execute(
+        "UPDATE announcements SET status='published', "
+        "published_at=COALESCE(published_at, ?), updated_at=? WHERE id=?",
+        (ts, ts, announcement_id),
+    )
+    return cursor.rowcount > 0
+
+
+def offline_announcement(conn: sqlite3.Connection, announcement_id: str) -> bool:
+    ts = now_ts()
+    cursor = conn.execute(
+        "UPDATE announcements SET status='offline', updated_at=? WHERE id=?",
+        (ts, announcement_id),
+    )
+    return cursor.rowcount > 0
+
+
+def delete_announcement(conn: sqlite3.Connection, announcement_id: str) -> bool:
+    cursor = conn.execute("DELETE FROM announcements WHERE id=?", (announcement_id,))
+    return cursor.rowcount > 0
+
+
+def list_online_announcements(
+    conn: sqlite3.Connection, *, now: int | None = None
+) -> list[dict[str, Any]]:
+    at = now if now is not None else now_ts()
+    rows = conn.execute(
+        "SELECT * FROM announcements WHERE LOWER(status)='published' "
+        "AND (publish_at IS NULL OR publish_at<=?) "
+        "AND (expires_at IS NULL OR expires_at>?) "
+        "ORDER BY pinned DESC, published_at DESC, id DESC",
+        (at, at),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# --------------------------------------------------------------------------- #
+# notification channels (item 20)
+# --------------------------------------------------------------------------- #
+def create_notification_channel(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    name: str,
+    enabled: bool = True,
+    events: list[str] | None = None,
+    config: dict[str, Any] | None = None,
+    secret_ciphertext: bytes | None = None,
+    channel_id: str | None = None,
+) -> str:
+    channel_id = channel_id or new_channel_id()
+    ts = now_ts()
+    conn.execute(
+        "INSERT INTO notification_channels(id, channel, name, enabled, events_json, "
+        "config_json, secret_ciphertext, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            channel_id,
+            channel,
+            name,
+            1 if enabled else 0,
+            json.dumps(events or [], ensure_ascii=False),
+            json.dumps(config or {}, ensure_ascii=False),
+            secret_ciphertext,
+            ts,
+            ts,
+        ),
+    )
+    return channel_id
+
+
+def get_notification_channel(conn: sqlite3.Connection, channel_id: str) -> dict[str, Any] | None:
+    return row_to_dict(
+        conn.execute(
+            "SELECT * FROM notification_channels WHERE id=?", (channel_id,)
+        ).fetchone()
+    )
+
+
+def list_notification_channels(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM notification_channels ORDER BY created_at ASC, id ASC"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def list_enabled_notification_channels(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM notification_channels WHERE enabled=1 ORDER BY created_at ASC, id ASC"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def update_notification_channel(
+    conn: sqlite3.Connection, channel_id: str, **fields: Any
+) -> bool:
+    allowed = {
+        "channel",
+        "name",
+        "enabled",
+        "events_json",
+        "config_json",
+        "secret_ciphertext",
+    }
+    sets = []
+    params: list[Any] = []
+    for key, value in fields.items():
+        if key not in allowed:
+            continue
+        sets.append(f"{key}=?")
+        params.append(int(value) if isinstance(value, bool) else value)
+    if not sets:
+        return False
+    sets.append("updated_at=?")
+    params.append(now_ts())
+    params.append(channel_id)
+    cursor = conn.execute(
+        "UPDATE notification_channels SET " + ", ".join(sets) + " WHERE id=?",
+        params,
+    )
+    return cursor.rowcount > 0
+
+
+def delete_notification_channel(conn: sqlite3.Connection, channel_id: str) -> bool:
+    cursor = conn.execute(
+        "DELETE FROM notification_channels WHERE id=?", (channel_id,)
+    )
+    return cursor.rowcount > 0
 
 
 # --------------------------------------------------------------------------- #

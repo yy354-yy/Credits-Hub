@@ -169,7 +169,7 @@ const scheduleHint = computed(() => {
 
     <details class="account-timing">
       <summary><AppIcon class="timing-chevron" name="chevron-right" :size="14" />同步与到期
-        <span v-if="account.authExpiry" :class="`text--${account.authExpiryTone}`">授权到期 {{ account.authExpiry }}</span>
+        <span v-if="account.authExpiry" :class="`text--${account.authExpiryTone}`">{{ account.authExpiry }}</span>
         <span v-else-if="account.scheduleLabel && account.scheduleLabel !== '—'">{{ account.scheduleLabel }}</span>
       </summary>
       <dl class="acc-card__aux">

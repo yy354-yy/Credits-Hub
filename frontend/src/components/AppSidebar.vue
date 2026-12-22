@@ -59,6 +59,7 @@ const allGroups: { title: string; items: NavItem[] }[] = [
     title: '系统',
     items: [
       { to: '/users', label: '用户管理', icon: 'user', adminOnly: true },
+      { to: '/announcements', label: '系统公告', icon: 'bell', adminOnly: true },
       { to: '/settings', label: '系统设置', icon: 'settings' },
     ],
   },
@@ -201,20 +202,20 @@ watch(
 
     <nav class="sidebar__nav" aria-label="页面导航">
       <div v-for="group in groups" :key="group.title" class="nav-group">
-        <p class="nav-group__title">{{ group.title }}</p>
+        <p v-if="!collapsed" class="nav-group__title">{{ group.title }}</p>
         <RouterLink
           v-for="item in group.items"
           :key="item.to"
           :to="item.to"
           class="nav-item"
           :class="{ 'is-active': isActive(item) }"
+          :aria-label="item.label"
           :title="collapsed ? item.label : undefined"
           :aria-current="isActive(item) ? 'page' : undefined"
           @click="closeMobile"
         >
           <AppIcon :name="item.icon" :size="17" />
           <span v-if="!collapsed" class="nav-item__label">{{ item.label }}</span>
-          <span v-if="collapsed" class="nav-item__tip" role="tooltip">{{ item.label }}</span>
         </RouterLink>
       </div>
     </nav>
@@ -490,31 +491,6 @@ watch(
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.nav-item__tip {
-  position: absolute;
-  left: calc(100% + 10px);
-  top: 50%;
-  translate: 0 -50%;
-  z-index: 90;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--popover);
-  color: var(--popover-foreground);
-  box-shadow: var(--surface-shadow-raised);
-  font-size: 11.5px;
-  font-weight: 400;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--motion-fast) var(--motion-ease);
-}
-
-.nav-item:hover .nav-item__tip,
-.nav-item:focus-visible .nav-item__tip {
-  opacity: 1;
 }
 
 .sidebar__foot {

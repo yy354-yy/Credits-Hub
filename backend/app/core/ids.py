@@ -56,3 +56,11 @@ def new_drift_id() -> str:
 
 def new_intent_id() -> str:
     return new_id("intent")
+
+
+def new_announcement_id() -> str:
+    return new_id("ann")
+
+
+def new_channel_id() -> str:
+    return new_id("ch")

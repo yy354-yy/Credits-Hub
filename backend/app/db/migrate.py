@@ -11,8 +11,95 @@ from ..core.errors import ConfigError
 from .connection import Database
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
-LATEST_VERSION = 8
+LATEST_VERSION = 10
 _LATEST_VERSION = LATEST_VERSION
+
+
+def _announcements_compat_sql(conn: sqlite3.Connection) -> str:
+    """Upgrade an old (pre-canonical) announcements table in place.
+
+    Databases created by the earlier 009 build have ``content``/``important``/
+    uppercase statuses and may lack ``publish_at``; upgrade them preserving
+    existing rows before 010 runs. Fresh databases already have the canonical
+    shape from 009, so this is a no-op for them.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(announcements)")}
+    if not columns:
+        return ""
+    statements: list[str] = []
+    if "body" not in columns and "content" in columns:
+        publish_expr = "publish_at" if "publish_at" in columns else "NULL"
+        if "published_at" in columns:
+            published_expr = "published_at"
+        else:
+            published_expr = (
+                "CASE WHEN LOWER(status)='published' "
+                f"THEN COALESCE({publish_expr}, updated_at) ELSE NULL END"
+            )
+        expires_expr = "expires_at" if "expires_at" in columns else "NULL"
+        created_expr = "created_at" if "created_at" in columns else "updated_at"
+        statements.append(
+            f"""
+            ALTER TABLE announcements RENAME TO announcements_legacy;
+            CREATE TABLE announcements (
+                id           TEXT PRIMARY KEY,
+                title        TEXT NOT NULL,
+                body         TEXT NOT NULL,
+                level        TEXT NOT NULL DEFAULT 'info'
+                    CHECK (level IN ('info', 'warning', 'critical')),
+                pinned       INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                status       TEXT NOT NULL DEFAULT 'draft'
+                    CHECK (status IN ('draft', 'published', 'offline')),
+                publish_at   INTEGER,
+                published_at INTEGER,
+                expires_at   INTEGER,
+                created_at   INTEGER NOT NULL,
+                updated_at   INTEGER NOT NULL
+            );
+            INSERT INTO announcements(
+                id, title, body, level, pinned, status, publish_at,
+                published_at, expires_at, created_at, updated_at
+            )
+            SELECT
+                id,
+                title,
+                content,
+                CASE
+                    WHEN LOWER(level) IN ('info', 'warning', 'critical') THEN LOWER(level)
+                    WHEN LOWER(level) = 'important' THEN 'critical'
+                    ELSE 'info'
+                END,
+                pinned,
+                CASE LOWER(status)
+                    WHEN 'published' THEN 'published'
+                    WHEN 'offline' THEN 'offline'
+                    ELSE 'draft'
+                END,
+                {publish_expr},
+                {published_expr},
+                {expires_expr},
+                {created_expr},
+                updated_at
+            FROM announcements_legacy;
+            DROP TABLE announcements_legacy;
+            """
+        )
+        columns = {
+            "id",
+            "title",
+            "body",
+            "level",
+            "pinned",
+            "status",
+            "publish_at",
+            "published_at",
+            "expires_at",
+            "created_at",
+            "updated_at",
+        }
+    if "publish_at" not in columns:
+        statements.append("ALTER TABLE announcements ADD COLUMN publish_at INTEGER;")
+    return "\n".join(statements)
 
 
 def _sync_platforms(conn: sqlite3.Connection) -> None:
@@ -22,7 +109,7 @@ def _sync_platforms(conn: sqlite3.Connection) -> None:
     ``capability_json``; the API renders those verbatim, so every migrate()
     (CLI, startup, test fixture) realigns the catalog here.
     """
-    from ..adapters.manifest import CONTRACT_VERSION, PLATFORMS
+    from ..adapters.manifest import CONTRACT_VERSION, PLATFORMS, is_forwardable
 
     for platform in PLATFORMS:
         platform_id = platform["platform_id"]
@@ -44,13 +131,14 @@ def _sync_platforms(conn: sqlite3.Connection) -> None:
         # 这样只有签到状态可读的 MiniMax 国际版不会被双开关挡在门外。
         real_caps = set(platform["capabilities"]) - {"VALIDATE"}
         live_enabled = 1 if real_caps and not platform["manual_only"] else 0
+        forwardable = 1 if is_forwardable(platform_id) else 0
         # 目录里新增的平台（M23 起：MiniMax 国际版 + 待接入渠道）需要先落行，
         # 否则 UPDATE 影响 0 行、供应商页永远看不到它们。
         conn.execute(
             "INSERT OR IGNORE INTO platforms("
             "id, display_name, region, unit, contract_version, evidence, approval_ref, "
-            "capability_json, login_methods_json, live_enabled, manual_only, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "capability_json, login_methods_json, live_enabled, manual_only, forwardable, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 platform_id,
                 platform["display_name"],
@@ -63,13 +151,14 @@ def _sync_platforms(conn: sqlite3.Connection) -> None:
                 json.dumps(list(platform["login_methods"])),
                 live_enabled,
                 1 if platform["manual_only"] else 0,
+                forwardable,
                 now_ts(),
             ),
         )
         conn.execute(
             "UPDATE platforms SET display_name=?, region=?, unit=?, evidence=?, "
             "capability_json=?, "
-            "login_methods_json=?, manual_only=?, live_enabled=?, "
+            "login_methods_json=?, manual_only=?, live_enabled=?, forwardable=?, "
             "contract_version=?, updated_at=? WHERE id=?",
             (
                 platform["display_name"],
@@ -84,6 +173,7 @@ def _sync_platforms(conn: sqlite3.Connection) -> None:
                 # start, so an M21 restart silently downgraded them to
                 # "not integrated" in the UI (M21f problem 1).
                 live_enabled,
+                forwardable,
                 CONTRACT_VERSION,
                 now_ts(),
                 platform_id,
@@ -114,6 +204,10 @@ def migrate(db: Database) -> int:
             if version in applied:
                 continue
             sql = path.read_text(encoding="utf-8")
+            if version == 10:
+                compat = _announcements_compat_sql(conn)
+                if compat:
+                    sql = compat + "\n" + sql
             try:
                 conn.executescript(
                     "BEGIN IMMEDIATE;\n"

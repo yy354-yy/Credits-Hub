@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from ..core.clock import now_ts, to_iso
 from ..core.errors import ApiError
 from ..db import repositories as repo
+from ..services import channel_status as channel_status_service
 from ..services import gateway as lanes
 from ..services import users as users_service
 from ..services import zm_stats as zm_service
@@ -312,28 +313,46 @@ def zm_stats(
     return zm_service.zm_stats(db, phone=phone, tz_offset=TZ_OFFSET)
 
 
-@router.get("/channels")
-def channels(request: Request, user_id: int | None = Query(default=None),
-             auth: AuthContext = Depends(require_session)):
-    """Which lanes this principal can actually call right now."""
+def _channel_status_response(
+    request: Request, auth: AuthContext, user_id: int | None, refresh: bool = False
+) -> dict[str, Any]:
     db = get_db(request)
     scoped = _target_user(auth, user_id)
-    available: dict[str, Any] = lanes.lane_available(db, scoped, own_details_only=not auth.is_admin)
-    # Show linked international accounts without advertising an unverified chat
-    # transport to model discovery, key routing, or the domestic account pool.
-    with db.read() as conn:
-        count = conn.execute(
-            "SELECT COUNT(*) FROM accounts WHERE platform_id='workbuddy_intl' "
-            "AND enabled=1 AND archived_at IS NULL AND auth_status='VALID' "
-            "AND (? IS NULL OR owner_user_id=?)", (scoped, scoped)
-        ).fetchone()[0]
-    available["workbuddy_intl"] = {
-        "channel": "workbuddy_intl", "platform_id": "workbuddy_intl",
-        "title": "WorkBuddy 国际版", "available": False, "accounts": count,
-        "models": [], "pool": [], "balanced": False,
-        "forwarding_blocked": True,
-    }
-    return {"channels": list(available.values())}
+    rows = channel_status_service.channel_status(
+        db,
+        request.app.state.settings,
+        get_cipher(request),
+        user_id=scoped,
+        refresh=refresh,
+    )
+    return {"channels": channel_status_service.public_channels(rows)}
+
+
+@router.get("/channels")
+def channels(
+    request: Request,
+    user_id: int | None = Query(default=None),
+    refresh: bool = Query(default=False),
+    auth: AuthContext = Depends(require_session),
+):
+    """只返回当前可用且可代理的通道，以及每个通道的模型名列表（不含账号明细）。
+
+    旧的 ``accounts``/``pool``/``balanced`` 字段已按业主需求移除；不可代理的
+    通道（如 workbuddy，以及 workbuddy_intl 等未接入转发的通道）不再返回。
+    ``refresh=true`` 会跳过模型缓存尝试重新拉取上游列表。
+    """
+    return _channel_status_response(request, auth, user_id, refresh=refresh)
+
+
+@router.get("/channel-status")
+def channel_status(
+    request: Request,
+    user_id: int | None = Query(default=None),
+    refresh: bool = Query(default=False),
+    auth: AuthContext = Depends(require_session),
+):
+    """Alias of ``/gateway/channels`` with the same clean payload."""
+    return _channel_status_response(request, auth, user_id, refresh=refresh)
 
 
 @router.get("/me")

@@ -70,6 +70,7 @@ const PAGES: PageEntry[] = [
     adminOnly: true,
   },
   { kind: 'page', id: 'p-settings', label: '系统设置', hint: '外观、通知与账号安全', icon: 'settings', to: '/settings' },
+  { kind: 'page', id: 'p-announcements', label: '系统公告', hint: '发布与管理站内公告', icon: 'bell', to: '/announcements', adminOnly: true },
 ]
 
 const pages = computed(() => PAGES.filter((page) => !page.adminOnly || session.isAdmin))

@@ -8,7 +8,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from app.core.clock import now_ts
+from app.core.clock import now_ts, to_iso
 from app.core.ids import new_account_id
 from app.core.security import CredentialCipher
 from app.db import repositories as repo
@@ -170,6 +170,15 @@ class TestScheduledZhimaRefresh:
             item["action"] == "auth.expire" and "手机号" in (item.get("safe_detail") or "")
             for item in audits
         )
+        client = make_client(settings)
+        login(client)
+        payload = client.get(
+            f"/api/v1/accounts/{account['id']}/authorization/status"
+        ).json()
+        assert payload["auto_refresh"] is False
+        assert payload["auth_status"] == "EXPIRED"
+        assert payload["last_probe_result"]["outcome"] == "AUTH_REQUIRED"
+        assert "手机号" in (payload["last_probe_result"]["safe_reason"] or "")
 
     def test_outside_24h_window_is_skipped(self, settings):
         db, cipher, account = _setup_zhima(settings, _record(expires_in=10 * 86400))
@@ -198,6 +207,107 @@ class TestScheduledZhimaRefresh:
             probe = credentials.probe_record(conn, account["id"])
         assert after["auth_status"] == "EXPIRED"
         assert probe is not None and "手机号" in (probe["safe_reason"] or "")
+        client = make_client(settings)
+        login(client)
+        payload = client.get(
+            f"/api/v1/accounts/{account['id']}/authorization/status"
+        ).json()
+        assert payload["auto_refresh"] is False
+        assert payload["auth_status"] == "EXPIRED"
+        assert "手机号" in (payload["last_probe_result"]["safe_reason"] or "")
+
+    def test_short_lived_token_is_auto_refreshable_and_status_syncs_new_expiry(
+        self, settings
+    ):
+        # 短有效期（10 分钟）但带 refreshToken：状态接口标记可自动续期；
+        # 定时刷新成功后，同一接口返回新的 expires_at 且仍为健康可续期。
+        new_exp = now_ts() + 7200
+        db, cipher, account = _setup_zhima(
+            settings, _record(expires_in=600)
+        )
+        with db.read() as conn:
+            short_exp = int(repo.get_credential(conn, account["id"])["expires_at"])
+        client = make_client(settings)
+        login(client)
+        before = client.get(
+            f"/api/v1/accounts/{account['id']}/authorization/status"
+        ).json()
+        assert before["auth_status"] == "VALID"
+        assert before["auto_refresh"] is True
+        assert before["expires_at"] == to_iso(short_exp)
+
+        refreshed = keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=_refresh_transport(access=_jwt(new_exp)),
+        )
+        assert refreshed == 1
+        after = client.get(
+            f"/api/v1/accounts/{account['id']}/authorization/status"
+        ).json()
+        assert after["auth_status"] == "VALID"
+        assert after["auto_refresh"] is True
+        assert after["expires_at"] == to_iso(new_exp)
+        assert after["expires_at"] != before["expires_at"]
+
+    def test_valid_zhima_without_refresh_token_is_not_auto_refreshable(self, settings):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=600))
+        client = make_client(settings)
+        login(client)
+        payload = client.get(
+            f"/api/v1/accounts/{account['id']}/authorization/status"
+        ).json()
+        assert payload["auto_refresh"] is True
+        # 去掉 refreshToken 后不能再声称会自动续期。
+        with db.write() as conn:
+            credentials.store_cli_auth(
+                conn,
+                cipher,
+                account=account,
+                record=_record(expires_in=600, refresh=None),  # type: ignore[arg-type]
+            )
+            repo.update_account(conn, account["id"], auth_status="VALID")
+        payload = client.get(
+            f"/api/v1/accounts/{account['id']}/authorization/status"
+        ).json()
+        assert payload["auth_status"] == "VALID"
+        assert payload["auto_refresh"] is False
+
+    def test_other_channel_is_never_marked_auto_refresh(self, settings):
+        prepare(settings, seed=True)
+        db = Database(settings.db_path)
+        cipher = CredentialCipher.from_key_file(settings.key_file)
+        with db.write() as conn:
+            account_id = new_account_id()
+            repo.create_account(
+                conn,
+                account_id=account_id,
+                platform_id="workbuddy_cn",
+                label="WB-测试",
+                auth_status="VALID",
+                enabled=True,
+            )
+            account = repo.get_account(conn, account_id)
+            credentials.store_cli_auth(
+                conn,
+                cipher,
+                account=account,
+                record={
+                    **_record(expires_in=600),
+                    "domain": "copilot.tencent.com",
+                    "refresh_expires_at": now_ts() + 30 * 86400,
+                },
+            )
+            repo.update_account(conn, account_id, auth_status="VALID")
+        client = make_client(settings)
+        login(client)
+        payload = client.get(
+            f"/api/v1/accounts/{account_id}/authorization/status"
+        ).json()
+        assert payload["auth_status"] == "VALID"
+        assert payload["auto_refresh"] is False
 
     def test_manual_account_token_refresh_rotates_zhima_credentials(self, settings, monkeypatch):
         db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))

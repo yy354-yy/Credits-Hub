@@ -2,6 +2,10 @@ import { request, requestUrl } from './client'
 import type {
   Account,
   AccountFilters,
+  AccountGroup,
+  Announcement,
+  AnnouncementPayload,
+  AnnouncementStatus,
   AuthorizationStatus,
   AuthSession,
   AuthSessionRegion,
@@ -27,6 +31,9 @@ import type {
   JobDetail,
   JobFilters,
   LoginMethod,
+  NotificationChannel,
+  NotificationChannelPayload,
+  NotificationChannelsResponse,
   Page,
   Job,
   Platform,
@@ -71,8 +78,9 @@ export const getAccounts = (filters: AccountFilters = {}, signal?: AbortSignal) 
   if (filters.status) query.set('status', filters.status)
   if (filters.cursor) query.set('cursor', filters.cursor)
   if (filters.limit) query.set('limit', String(filters.limit))
+  if (filters.groupBy) query.set('group_by', filters.groupBy)
   const suffix = query.toString() ? `?${query.toString()}` : ''
-  return request<Page<Account>>(`/accounts${suffix}`, { signal })
+  return request<Page<Account> & { groups?: AccountGroup[] }>(`/accounts${suffix}`, { signal })
 }
 
 export const createAccount = (platformId: string, label: string) =>
@@ -203,6 +211,63 @@ export const putSettings = (update: SettingsUpdate) =>
 
 export const testNotification = () =>
   request<TestNotificationResponse>('/notifications/test', { method: 'POST' })
+
+/* ---------- 系统公告 ---------- */
+
+export const getActiveAnnouncements = (signal?: AbortSignal) =>
+  request<{ items: Announcement[] }>('/announcements/active', { signal })
+
+export const getAnnouncements = (
+  params: { status?: AnnouncementStatus | ''; page?: number; page_size?: number } = {},
+  signal?: AbortSignal,
+) => {
+  const query = new URLSearchParams()
+  if (params.status) query.set('status', params.status)
+  if (params.page) query.set('page', String(params.page))
+  if (params.page_size) query.set('page_size', String(params.page_size))
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return request<{ items: Announcement[]; total: number }>(`/announcements${suffix}`, { signal })
+}
+
+export const createAnnouncement = (body: AnnouncementPayload) =>
+  request<Announcement>('/announcements', { method: 'POST', body })
+
+export const updateAnnouncement = (id: number | string, body: Partial<AnnouncementPayload>) =>
+  request<Announcement>(`/announcements/${encodeURIComponent(String(id))}`, { method: 'PUT', body })
+
+export const publishAnnouncement = (id: number | string) =>
+  request<Announcement>(`/announcements/${encodeURIComponent(String(id))}/publish`, { method: 'POST' })
+
+export const offlineAnnouncement = (id: number | string) =>
+  request<Announcement>(`/announcements/${encodeURIComponent(String(id))}/offline`, { method: 'POST' })
+
+export const deleteAnnouncement = (id: number | string) =>
+  request<void>(`/announcements/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
+
+/* ---------- 外部通知渠道 ---------- */
+
+export const getNotificationChannels = (signal?: AbortSignal) =>
+  request<NotificationChannelsResponse>('/notifications/channels', { signal })
+
+export const createNotificationChannel = (body: NotificationChannelPayload) =>
+  request<NotificationChannel>('/notifications/channels', { method: 'POST', body })
+
+export const updateNotificationChannel = (
+  id: number | string,
+  body: Partial<NotificationChannelPayload>,
+) =>
+  request<NotificationChannel>(`/notifications/channels/${encodeURIComponent(String(id))}`, {
+    method: 'PUT',
+    body,
+  })
+
+export const deleteNotificationChannel = (id: number | string) =>
+  request<void>(`/notifications/channels/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
+
+export const testNotificationChannel = (id: number | string) =>
+  request<TestNotificationResponse>(`/notifications/channels/${encodeURIComponent(String(id))}/test`, {
+    method: 'POST',
+  })
 
 export const getReady = (signal?: AbortSignal) =>
   requestUrl<HealthReady>('/health/ready', { signal })

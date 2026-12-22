@@ -80,6 +80,7 @@ def test_session_submission_and_status_shape(authed, settings, caplog):
         "captured_at",
         "expires_hint",
         "expires_at",
+        "auto_refresh",
         "last_probe_at",
         "last_probe_result",
     }
@@ -90,6 +91,7 @@ def test_session_submission_and_status_shape(authed, settings, caplog):
     assert payload["external_account"] is None
     assert payload["captured_at"] is not None and payload["captured_at"].endswith("Z")
     assert payload["expires_hint"] == "2026-12-20T00:00:00Z"
+    assert payload["auto_refresh"] is False
     assert payload["last_probe_at"] is None
     assert payload["last_probe_result"] is None
     assert SECRET_COOKIE not in status.text

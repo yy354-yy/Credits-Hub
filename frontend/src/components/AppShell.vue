@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import AppSidebar from './AppSidebar.vue'
 import AppTopbar from './AppTopbar.vue'
 import CommandPalette from './CommandPalette.vue'
+import AnnouncementBanner from './AnnouncementBanner.vue'
 import { useUiStore } from '@/stores/ui'
 import { useSettingsStore } from '@/stores/settings'
 import { usePlatformsStore } from '@/stores/platforms'
@@ -43,7 +44,14 @@ function onGlobalKeydown(event: KeyboardEvent) {
   }
 }
 
+const mobileViewport = window.matchMedia('(max-width: 767px)')
+function syncDrawer() {
+  if (!mobileViewport.matches) ui.mobileNavOpen = false
+}
+
 onMounted(() => {
+  syncDrawer()
+  mobileViewport.addEventListener('change', syncDrawer)
   appScrollEl.value = scrollRef.value
   void settings.load()
   void platforms.load()
@@ -51,6 +59,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  mobileViewport.removeEventListener('change', syncDrawer)
   window.removeEventListener('keydown', onGlobalKeydown)
 })
 
@@ -78,6 +87,7 @@ watch(
       <AppTopbar />
       <main id="main" ref="scrollRef" class="app-scroll" tabindex="-1">
         <div class="app-canvas">
+          <AnnouncementBanner />
           <slot />
         </div>
       </main>

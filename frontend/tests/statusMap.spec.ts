@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   bindingState,
   buildProviderCard,
+  isForwardablePlatform,
   providerAvailability,
   providerAvailabilityMeta,
   providerInitial,
@@ -67,6 +68,16 @@ function job(overrides: Partial<Job> = {}): Job {
     ...overrides,
   } as Job
 }
+
+describe('isForwardablePlatform', () => {
+  it('以后端 forwardable / category 为准', () => {
+    expect(isForwardablePlatform(platform({ forwardable: true }))).toBe(true)
+    expect(isForwardablePlatform(platform({ forwardable: false, category: 'forwardable' }))).toBe(false)
+    expect(isForwardablePlatform(platform({ category: 'forwardable' }))).toBe(true)
+    expect(isForwardablePlatform(platform({ category: 'checkin_only' }))).toBe(false)
+    expect(isForwardablePlatform(platform())).toBe(false)
+  })
+})
 
 describe('providerAvailability', () => {
   it('仅人工平台视为尚未接入', () => {

@@ -11,9 +11,23 @@ router = APIRouter(prefix="/platforms", tags=["platforms"])
 
 
 @router.get("")
-def list_platforms(request: Request, _auth: AuthContext = Depends(require_session)):
+def list_platforms(
+    request: Request,
+    category: str | None = None,
+    forwardable: bool | None = None,
+    _auth: AuthContext = Depends(require_session),
+):
+    if category is not None and category != "forwardable":
+        from ..core.errors import validation_error
+
+        raise validation_error("category 只支持 forwardable")
     db = get_db(request)
     with db.read() as conn:
         rows = repo.list_platforms(conn)
         counts = repo.platform_account_counts(conn, owner_user_id=_auth.account_owner_id)
-    return {"items": [platform_out(row, counts.get(row["id"], 0)) for row in rows]}
+    items = [platform_out(row, counts.get(row["id"], 0)) for row in rows]
+    if category == "forwardable" or forwardable is True:
+        items = [item for item in items if item["forwardable"]]
+    elif forwardable is False:
+        items = [item for item in items if not item["forwardable"]]
+    return {"items": items}

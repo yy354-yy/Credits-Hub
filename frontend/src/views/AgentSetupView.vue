@@ -6,11 +6,10 @@ import PageHeader from '@/components/chronicle/PageHeader.vue'
 import CopyButton from '@/components/CopyButton.vue'
 import { getGatewayChannels } from '@/api/endpoints'
 import type { GatewayChannel } from '@/api/types'
+import { channelModelsState, visibleGatewayChannels } from '@/utils/gatewayChannels'
 
 /** 密钥占位：真实密钥在「API 网关」页新建，只在创建时显示一次。 */
 const KEY_PLACEHOLDER = 'sk-hub-你的密钥'
-
-const FALLBACK_MODELS = ['wb/auto', 'wb/glm-5.3', 'mm/MiniMax-M3.1-Flash', 'zm/deepseek-v4.1-flash']
 
 const channels = ref<GatewayChannel[]>([])
 const guides = ['Claude Code', 'Codex CLI', '编辑器', '桌面客户端', 'SDK', '可用模型', '常见问题']
@@ -33,25 +32,39 @@ interface ChannelRow {
   channel: string
   title: string
   prefix: string
-  available: boolean
-  accounts: number
   models: string[]
+  modelsAvailable: boolean
 }
 
 const channelRows = computed<ChannelRow[]>(() =>
-  channels.value.map((item) => ({
-    channel: item.channel,
-    title: item.title,
-    prefix: alias(item.channel),
-    available: item.available ?? (item.accounts > 0),
-    accounts: item.accounts,
-    models: item.models.map((model) => `${alias(item.channel)}/${model}`),
-  })),
+  visibleGatewayChannels(channels.value).map((item) => {
+    const available = channelModelsState(item) === 'ok'
+    return {
+      channel: item.channel,
+      title: item.title,
+      prefix: alias(item.channel),
+      modelsAvailable: available,
+      models: available ? item.models.map((model) => `${alias(item.channel)}/${model}`) : [],
+    }
+  }),
 )
 
-const modelList = computed<string[]>(() => {
-  const live = channelRows.value.filter((row) => row.available).flatMap((row) => row.models)
-  return live.length > 0 ? live : FALLBACK_MODELS
+const modelList = computed<string[]>(() => channelRows.value.flatMap((row) => row.models))
+
+/** 代码示例优先使用当前可用模型；无可用模型时退回占位符，避免展示已下线的通道示例。 */
+const sampleModel = computed(() => modelList.value[0] ?? '通道/模型')
+const claudeModel = computed(
+  () => modelList.value.find((model) => /claude/i.test(model)) ?? sampleModel.value,
+)
+const fastModel = computed(
+  () =>
+    modelList.value.find((model) => /(auto|flash|mini|small|haiku)/i.test(model)) ??
+    sampleModel.value,
+)
+const bareModel = computed(() => {
+  const value = sampleModel.value
+  const index = value.indexOf('/')
+  return index >= 0 ? value.slice(index + 1) : value
 })
 
 async function loadChannels() {
@@ -63,7 +76,7 @@ async function loadChannels() {
     channels.value = res.channels
   } catch {
     channels.value = []
-    channelsError.value = '通道状态读取失败，下面是常用模型示例'
+    channelsError.value = '通道状态读取失败，模型示例暂用占位符'
   } finally {
     loading.value = false
   }
@@ -76,7 +89,7 @@ const quickCurl = computed(() =>
     `curl ${origin.value}/v1/chat/completions \\`,
     `  -H "Authorization: Bearer ${KEY_PLACEHOLDER}" \\`,
     '  -H "Content-Type: application/json" \\',
-    '  -d \'{"model":"wb/auto","messages":[{"role":"user","content":"你好"}],"stream":false}\'',
+    `  -d '{"model":"${sampleModel.value}","messages":[{"role":"user","content":"你好"}],"stream":false}'`,
   ].join('\n'),
 )
 
@@ -84,8 +97,8 @@ const claudePowershell = computed(() =>
   [
     '$env:ANTHROPIC_BASE_URL = "' + origin.value + '"',
     `$env:ANTHROPIC_AUTH_TOKEN = "${KEY_PLACEHOLDER}"`,
-    '$env:ANTHROPIC_MODEL = "wb/kimi-k3"',
-    '$env:ANTHROPIC_SMALL_FAST_MODEL = "wb/auto"',
+    `$env:ANTHROPIC_MODEL = "${claudeModel.value}"`,
+    `$env:ANTHROPIC_SMALL_FAST_MODEL = "${fastModel.value}"`,
     'claude',
   ].join('\n'),
 )
@@ -94,8 +107,8 @@ const claudeShell = computed(() =>
   [
     `export ANTHROPIC_BASE_URL="${origin.value}"`,
     `export ANTHROPIC_AUTH_TOKEN="${KEY_PLACEHOLDER}"`,
-    'export ANTHROPIC_MODEL="wb/kimi-k3"',
-    'export ANTHROPIC_SMALL_FAST_MODEL="wb/auto"',
+    `export ANTHROPIC_MODEL="${claudeModel.value}"`,
+    `export ANTHROPIC_SMALL_FAST_MODEL="${fastModel.value}"`,
     'claude',
   ].join('\n'),
 )
@@ -103,7 +116,7 @@ const claudeShell = computed(() =>
 const codexToml = computed(() =>
   [
     '# ~/.codex/config.toml',
-    'model = "wb/auto"',
+    `model = "${sampleModel.value}"`,
     'model_provider = "hub"',
     '',
     '[model_providers.hub]',
@@ -136,7 +149,7 @@ const pythonSnippet = computed(() =>
     ')',
     '',
     'resp = client.chat.completions.create(',
-    '    model="wb/auto",',
+    `    model="${sampleModel.value}",`,
     '    messages=[{"role": "user", "content": "你好"}],',
     ')',
     'print(resp.choices[0].message.content)',
@@ -153,7 +166,7 @@ const nodeSnippet = computed(() =>
     '})',
     '',
     'const res = await client.chat.completions.create({',
-    "  model: 'wb/auto',",
+    `  model: '${sampleModel.value}',`,
     "  messages: [{ role: 'user', content: '你好' }],",
     '})',
     'console.log(res.choices[0].message.content)',
@@ -170,7 +183,7 @@ const anthropicSnippet = computed(() =>
     '})',
     '',
     'const msg = await client.messages.create({',
-    "  model: 'wb/kimi-k3',",
+    `  model: '${claudeModel.value}',`,
     '  max_tokens: 512,',
     "  messages: [{ role: 'user', content: '你好' }],",
     '})',
@@ -266,7 +279,7 @@ onMounted(loadChannels)
       </div>
 
       <p class="field-hint">
-        模型必须显式指定成网关支持的名称，例如 <code class="mono">wb/kimi-k3</code>；
+        模型必须显式指定成网关支持的名称，例如 <code class="mono">{{ claudeModel }}</code>；
         省略通道前缀会得到 <code class="mono">model not found</code>。
         <code class="mono">ANTHROPIC_SMALL_FAST_MODEL</code> 用于后台的小请求，建议同样指定。
       </p>
@@ -334,7 +347,7 @@ onMounted(loadChannels)
       </div>
       <div class="kv">
         <span class="kv__key">Model</span>
-        <code class="mono kv__value">{{ modelList[0] ?? 'wb/auto' }}</code>
+        <code class="mono kv__value">{{ sampleModel }}</code>
         <span class="small muted">名称里带斜杠属于正常现象，不是路径</span>
       </div>
 
@@ -362,7 +375,7 @@ onMounted(loadChannels)
           <code class="mono">{{ origin }}</code>，不要重复。
         </li>
         <li>API Key 填新建的 <code class="mono">sk-hub-…</code> 密钥，不要填上游平台的账号密码。</li>
-        <li>模型列表手动添加，格式为 <code class="mono">通道/模型</code>，例如 <code class="mono">wb/auto</code>。</li>
+        <li>模型列表手动添加，格式为 <code class="mono">通道/模型</code>，例如 <code class="mono">{{ sampleModel }}</code>。</li>
         <li>遇到 401 时先确认客户端没有把 Key 再拼一次 <code class="mono">Bearer</code> 前缀。</li>
       </ul>
     </section>
@@ -422,7 +435,7 @@ onMounted(loadChannels)
       <p v-if="channelsError" class="small muted">{{ channelsError }}</p>
 
       <div v-if="channelRows.length === 0" class="model-models">
-        <span v-for="model in FALLBACK_MODELS" :key="model" class="tag mono">{{ model }}</span>
+        <span class="small muted">{{ channelsError ?? '暂未获取到可用通道' }}</span>
       </div>
 
       <div v-else class="model-rows">
@@ -430,10 +443,10 @@ onMounted(loadChannels)
           <div class="model-row__head">
             <span class="model-row__title">{{ row.title }}</span>
             <code class="mono model-row__prefix">{{ row.prefix }}/</code>
-            <span v-if="!row.available" class="tag">无账号</span>
+            <span v-if="!row.modelsAvailable" class="tag">暂无模型</span>
             <span class="spacer"></span>
             <span class="small muted">
-              {{ row.available && !row.accounts ? '共享通道' : `${row.accounts} 个账号` }} · {{ row.models.length }} 个模型
+              {{ row.modelsAvailable ? `${row.models.length} 个模型` : '暂未获取到模型列表' }}
             </span>
           </div>
           <div class="model-row__models">
@@ -462,7 +475,7 @@ onMounted(loadChannels)
         <li class="faq__item">
           <span class="faq__q">404 model not found</span>
           <span class="faq__a">
-            模型名没带通道前缀。写成 <code class="mono">wb/auto</code> 而不是 <code class="mono">auto</code>。
+            模型名没带通道前缀。写成 <code class="mono">{{ sampleModel }}</code> 而不是 <code class="mono">{{ bareModel }}</code>。
           </span>
         </li>
         <li class="faq__item">

@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import accounts as accounts_api
+from .api import announcements as announcements_api
 from .api import auth as auth_api
 from .api import balances as balances_api
 from .api import checkin_config as checkin_config_api
@@ -162,6 +163,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     v1.include_router(summary_api.router)
     v1.include_router(settings_api.router)
     v1.include_router(notifications_api.router)
+    v1.include_router(announcements_api.router)
     v1.include_router(gateway_keys_api.router)
     v1.include_router(checkin_config_api.router)
     v1.include_router(zhima_api.router)

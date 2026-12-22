@@ -1,5 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createAuthSession, postBalance, postCheckin } from '@/api/endpoints'
+import {
+  createAnnouncement,
+  createAuthSession,
+  createNotificationChannel,
+  deleteAnnouncement,
+  deleteNotificationChannel,
+  getAccounts,
+  getActiveAnnouncements,
+  getAnnouncements,
+  getNotificationChannels,
+  offlineAnnouncement,
+  postBalance,
+  postCheckin,
+  publishAnnouncement,
+  testNotificationChannel,
+  updateAnnouncement,
+  updateNotificationChannel,
+} from '@/api/endpoints'
 import { setCsrfToken, setFetchImpl } from '@/api/client'
 
 type FetchMock = ReturnType<typeof vi.fn>
@@ -56,6 +73,63 @@ describe('真实任务请求', () => {
     expect(second.body).toBe(
       '{"platform_id":"qoder_cn","region":"CN","method":"PAT","payload":{"pat":"pat-1"}}',
     )
+  })
+
+  it('账号列表可按供应商分组请求 group_by=platform', async () => {
+    await getAccounts({ platform: 'trae_cn', groupBy: 'platform', limit: 20 })
+    const [url] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/v1/accounts?platform=trae_cn&limit=20&group_by=platform')
+  })
+
+  it('公告接口路径与动作符合契约', async () => {
+    await getActiveAnnouncements()
+    await getAnnouncements({ status: 'draft', page: 2, page_size: 20 })
+    await createAnnouncement({ title: '维护', body: '正文' })
+    await updateAnnouncement('a-1', { pinned: true })
+    await publishAnnouncement('a-1')
+    await offlineAnnouncement('a-1')
+    await deleteAnnouncement('a-1')
+    const calls = fetchMock.mock.calls as [string, RequestInit][]
+    expect(calls.map(([url]) => url)).toEqual([
+      '/api/v1/announcements/active',
+      '/api/v1/announcements?status=draft&page=2&page_size=20',
+      '/api/v1/announcements',
+      '/api/v1/announcements/a-1',
+      '/api/v1/announcements/a-1/publish',
+      '/api/v1/announcements/a-1/offline',
+      '/api/v1/announcements/a-1',
+    ])
+    expect(calls.map(([, init]) => init.method)).toEqual([
+      'GET',
+      'GET',
+      'POST',
+      'PUT',
+      'POST',
+      'POST',
+      'DELETE',
+    ])
+  })
+
+  it('通知渠道接口路径与动作符合契约', async () => {
+    await getNotificationChannels()
+    await createNotificationChannel({
+      channel: 'feishu',
+      name: '运维群',
+      config: { webhook_url: 'https://open.feishu.cn/hook/x' },
+      events: ['checkin.failed'],
+    })
+    await updateNotificationChannel(7, { enabled: false })
+    await testNotificationChannel(7)
+    await deleteNotificationChannel(7)
+    const calls = fetchMock.mock.calls as [string, RequestInit][]
+    expect(calls.map(([url]) => url)).toEqual([
+      '/api/v1/notifications/channels',
+      '/api/v1/notifications/channels',
+      '/api/v1/notifications/channels/7',
+      '/api/v1/notifications/channels/7/test',
+      '/api/v1/notifications/channels/7',
+    ])
+    expect(calls.map(([, init]) => init.method)).toEqual(['GET', 'POST', 'PUT', 'POST', 'DELETE'])
   })
 
   it('已有账号重登录带 account_id，新建账号不带', async () => {

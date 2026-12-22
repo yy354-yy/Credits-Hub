@@ -22,6 +22,9 @@ def test_platform_list_contract(authed):
         "login_methods": ["DEVICE_CODE", "IMPORT"],
         "live_enabled": True,
         "manual_only": False,
+        "forwardable": True,
+        "categories": ["forwardable"],
+        "category": "forwardable",
         "account_count": 2,
         "disabled_reason": "已接入真实接口",
     }

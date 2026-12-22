@@ -5,6 +5,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import SkeletonBlock from '@/components/SkeletonBlock.vue'
+import NotificationChannelsPanel from '@/components/settings/NotificationChannelsPanel.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import UiCard from '@/components/ui/UiCard.vue'
 import UiBadge from '@/components/ui/UiBadge.vue'
@@ -19,7 +20,7 @@ import { ApiError } from '@/api/client'
 import { describeError } from '@/utils/status'
 import { formatDateTime } from '@/utils/format'
 import { startPoller, type Poller } from '@/utils/polling'
-import type { HealthReady, NotificationMode } from '@/api/types'
+import type { HealthReady } from '@/api/types'
 
 const settings = useSettingsStore()
 const platforms = usePlatformsStore()
@@ -44,7 +45,7 @@ const section = ref<SectionKey>('appearance')
 const sections = computed<{ key: SectionKey; label: string; hint: string; icon: string; adminOnly?: boolean }[]>(() => [
   { key: 'appearance', label: '外观', hint: '主题与密度', icon: 'sun' },
   { key: 'runtime', label: '运行', hint: '时区、暂停、保留', icon: 'clock', adminOnly: true },
-  { key: 'notifications', label: '通知', hint: 'Webhook / 邮件', icon: 'bell', adminOnly: true },
+  { key: 'notifications', label: '通知', hint: '飞书 / 企业微信 / 邮件 / Webhook', icon: 'bell', adminOnly: true },
   { key: 'platforms', label: '平台与连接', hint: '真实写入许可', icon: 'layers', adminOnly: true },
   { key: 'security', label: '账号安全', hint: '密码与会话', icon: 'lock' },
   { key: 'team', label: '团队', hint: '用户与角色', icon: 'user', adminOnly: true },
@@ -58,17 +59,11 @@ const form = reactive({
   timezone: 'Asia/Shanghai',
   paused: false,
   retention_days: 180,
-  mode: 'none' as NotificationMode,
-  webhookUrl: '',
 })
 
 const formError = ref<string | null>(null)
 const fieldErrors = reactive<Record<string, string>>({})
 const saving = ref(false)
-
-const noticeError = ref<string | null>(null)
-const noticeMessage = ref<string | null>(null)
-const testing = ref(false)
 
 const health = ref<HealthReady | null>(null)
 const healthError = ref<string | null>(null)
@@ -138,14 +133,10 @@ function hasEdits(data: typeof settings.data) {
   if (form.timezone.trim() !== data.timezone) return true
   if (form.paused !== data.paused) return true
   if (Number(form.retention_days) !== data.retention_days) return true
-  if (form.mode !== data.notification.mode) return true
-  if (form.mode === 'webhook' && form.webhookUrl.trim() !== (data.notification.webhook_url ?? '')) return true
   return false
 }
 
 const dirty = computed(() => hasEdits(settings.data))
-const notificationConfigured = computed(() => settings.data?.notification.configured ?? false)
-const allowlist = computed(() => settings.data?.notification.webhook_host_allowlist ?? [])
 
 const healthLabel = computed(() => {
   if (healthError.value) return healthError.value
@@ -165,16 +156,12 @@ function syncForm() {
   form.timezone = data.timezone
   form.paused = data.paused
   form.retention_days = data.retention_days
-  form.mode = data.notification.mode
-  form.webhookUrl = data.notification.webhook_url ?? ''
 }
 
 function clearErrors() {
   formError.value = null
   delete fieldErrors.timezone
   delete fieldErrors.retention_days
-  delete fieldErrors.webhook_url
-  delete fieldErrors.notification
 }
 
 function validate(): boolean {
@@ -183,9 +170,6 @@ function validate(): boolean {
   const retention = Number(form.retention_days)
   if (!Number.isInteger(retention) || retention < 30 || retention > 3650) {
     fieldErrors.retention_days = '保留天数需为 30–3650 的整数'
-  }
-  if (form.mode === 'webhook' && !form.webhookUrl.trim()) {
-    fieldErrors.webhook_url = 'Webhook 地址不能为空'
   }
   return Object.keys(fieldErrors).length === 0
 }
@@ -198,10 +182,6 @@ async function save() {
       timezone: form.timezone.trim(),
       paused: form.paused,
       retention_days: Number(form.retention_days),
-      notification:
-        form.mode === 'webhook'
-          ? { mode: form.mode, webhook_url: form.webhookUrl.trim() }
-          : { mode: form.mode },
     })
     syncForm()
     ui.notify('success', '设置已保存')
@@ -210,30 +190,8 @@ async function save() {
     formError.value = message
     if (message.includes('timezone')) fieldErrors.timezone = message
     if (message.includes('retention')) fieldErrors.retention_days = message
-    if (message.includes('Webhook') || message.includes('webhook')) fieldErrors.webhook_url = message
   } finally {
     saving.value = false
-  }
-}
-
-async function sendTest() {
-  if (testing.value) return
-  noticeError.value = null
-  noticeMessage.value = null
-  testing.value = true
-  try {
-    const result = await settings.test()
-    noticeMessage.value = `测试通知已排队（outbox ${result.outbox_id}），正文不含用户数据`
-    ui.notify('success', '测试通知已排队')
-  } catch (err) {
-    if (err instanceof ApiError && err.code === 'NOT_CONFIGURED') {
-      noticeError.value = '通知未配置：请先保存有效的通知配置；Webhook 域名还需服务端允许'
-    } else {
-      noticeError.value = describeError(err)
-    }
-    ui.notify('error', noticeError.value)
-  } finally {
-    testing.value = false
   }
 }
 
@@ -337,7 +295,7 @@ onBeforeUnmount(() => {
           退出登录
         </button>
         <button
-          v-if="session.isAdmin"
+          v-if="session.isAdmin && section !== 'notifications'"
           class="btn btn--primary"
           type="button"
           :disabled="saving || !settings.data || !dirty"
@@ -351,7 +309,7 @@ onBeforeUnmount(() => {
       <template #meta>
         <span v-if="dirty" class="settings-dirty">
           <span class="settings-dirty__dot" aria-hidden="true" />
-          有未保存的运行/通知改动
+          有未保存的运行改动
         </span>
       </template>
     </PageHeader>
@@ -569,74 +527,9 @@ onBeforeUnmount(() => {
           <UiCard
             v-else-if="section === 'notifications'"
             title="通知"
-            description="签到失败或余额异常时的提醒方式。通知正文固定，不含账号或令牌数据。"
+            description="签到失败、余额不足、授权过期或公告发布时，推送到已启用的外部通知渠道。"
           >
-            <template #actions>
-              <UiBadge :tone="notificationConfigured ? 'success' : 'neutral'">
-                {{ notificationConfigured ? '已配置' : '未配置' }}
-              </UiBadge>
-            </template>
-            <div class="settings-stack">
-              <fieldset class="notify-modes">
-                <legend class="ui-label">通知方式</legend>
-                <label class="notify-mode">
-                  <input v-model="form.mode" type="radio" value="none" :disabled="saving" />
-                  <span>不通知</span>
-                </label>
-                <label class="notify-mode">
-                  <input v-model="form.mode" type="radio" value="webhook" :disabled="saving" />
-                  <span>Webhook</span>
-                </label>
-                <label class="notify-mode">
-                  <input v-model="form.mode" type="radio" value="email" :disabled="saving" />
-                  <span>邮件</span>
-                </label>
-              </fieldset>
-
-              <div v-if="form.mode === 'webhook'" class="field">
-                <label class="field-label" for="settings-webhook">Webhook 地址（仅 https）</label>
-                <input
-                  id="settings-webhook"
-                  v-model="form.webhookUrl"
-                  class="input"
-                  type="url"
-                  inputmode="url"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="https://..."
-                  :aria-invalid="Boolean(fieldErrors.webhook_url)"
-                  :disabled="saving"
-                />
-                <span v-if="fieldErrors.webhook_url" class="field-error">
-                  <AppIcon name="alert-circle" :size="12" />{{ fieldErrors.webhook_url }}
-                </span>
-                <span v-else class="field-hint">域名必须命中服务端允许清单；通知正文固定，不含账号或令牌数据。</span>
-                <span class="field-hint">
-                  允许清单：{{ allowlist.length > 0 ? allowlist.join('、') : '空（当前无法配置真实 Webhook）' }}
-                </span>
-              </div>
-
-              <p v-if="form.mode === 'email'" class="field-hint">
-                本轮不收集邮箱地址，邮件通知保持未配置状态；只保留模式选项。
-              </p>
-
-              <div class="notice-test">
-                <button class="btn btn--sm" type="button" :disabled="testing" @click="sendTest">
-                  <AppIcon :name="testing ? 'spinner' : 'bell'" :size="14" :class="{ spin: testing }" />
-                  {{ testing ? '发送中…' : '发送测试通知' }}
-                </button>
-                <span class="small muted">未配置时服务端返回 409，界面显示“未配置”而不是成功</span>
-              </div>
-
-              <div v-if="noticeError" class="alert alert--warning" role="alert">
-                <AppIcon name="alert-triangle" :size="16" />
-                <div class="alert__body">{{ noticeError }}</div>
-              </div>
-              <div v-if="noticeMessage" class="alert alert--success">
-                <AppIcon name="check" :size="16" />
-                <div class="alert__body">{{ noticeMessage }}</div>
-              </div>
-            </div>
+            <NotificationChannelsPanel />
           </UiCard>
 
           <UiCard

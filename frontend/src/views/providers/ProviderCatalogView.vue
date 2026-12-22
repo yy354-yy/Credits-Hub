@@ -39,6 +39,7 @@ const searchInput = ref(queryText(route.query.q))
 const q = ref(queryText(route.query.q).trim())
 const binding = ref(queryText(route.query.binding) || 'all')
 const region = ref(queryText(route.query.region) || 'all')
+const forwardable = ref(queryText(route.query.forwardable) === '1' ? 'only' : 'all')
 const statsReady = ref(false)
 let searchTimer: number | undefined
 let syncingFromRoute = false
@@ -71,6 +72,7 @@ const filteredCards = computed(() => {
     }
     if (wanted && card.binding !== wanted) return false
     if (region.value !== 'all' && card.region !== region.value) return false
+    if (forwardable.value === 'only' && !card.forwardable) return false
     return true
   })
 })
@@ -100,8 +102,9 @@ function normalizeQuery() {
   if (q.value.trim()) next.q = q.value.trim()
   if (binding.value !== 'all') next.binding = binding.value
   if (region.value !== 'all') next.region = region.value
+  if (forwardable.value === 'only') next.forwardable = '1'
   const current: Record<string, string> = {}
-  for (const key of ['q', 'binding', 'region']) {
+  for (const key of ['q', 'binding', 'region', 'forwardable']) {
     const value = queryText(route.query[key])
     if (value) current[key] = value
   }
@@ -113,6 +116,7 @@ function applyRouteQuery() {
   const nextQ = queryText(route.query.q).trim()
   const nextBinding = queryText(route.query.binding) || 'all'
   const nextRegion = queryText(route.query.region) || 'all'
+  const nextForwardable = queryText(route.query.forwardable) === '1' ? 'only' : 'all'
   syncingFromRoute = true
   if (nextQ !== q.value) {
     q.value = nextQ
@@ -120,6 +124,7 @@ function applyRouteQuery() {
   }
   binding.value = nextBinding
   region.value = nextRegion
+  forwardable.value = nextForwardable
   void nextTick(() => {
     syncingFromRoute = false
   })
@@ -130,6 +135,7 @@ function clearFilters() {
   q.value = ''
   binding.value = 'all'
   region.value = 'all'
+  forwardable.value = 'all'
   void router.replace({ query: {} })
 }
 
@@ -140,7 +146,7 @@ watch(searchInput, (value) => {
   }, 300)
 })
 
-watch([q, binding, region], () => {
+watch([q, binding, region, forwardable], () => {
   if (syncingFromRoute) return
   normalizeQuery()
 })
@@ -219,12 +225,14 @@ onBeforeUnmount(() => {
       :q="searchInput"
       :binding="binding"
       :region="region"
+      :forwardable="forwardable"
       :regions="regions"
       :total="totalPlatforms"
       :result-count="filteredCards.length"
       @update:q="searchInput = $event"
       @update:binding="binding = $event"
       @update:region="region = $event"
+      @update:forwardable="forwardable = $event"
       @clear="clearFilters"
     />
 

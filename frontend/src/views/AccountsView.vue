@@ -23,6 +23,7 @@ import { getAccounts } from '@/api/endpoints'
 import { describeError } from '@/utils/status'
 import { todayIsoIn } from '@/utils/format'
 import { buildAccountVM, type AccountVM } from '@/utils/accountVm'
+import { groupAccountsByProvider, sortAccountsByProvider } from '@/utils/accountGroups'
 import {
   AUTH_FILTER_OPTIONS,
   ENABLED_FILTER_OPTIONS,
@@ -165,6 +166,19 @@ const clientOnly = computed(() => hasClientOnlyFilter(filters))
 const visibleVms = computed(() =>
   clientOnly.value ? pageVms.value.filter((account) => accountMatches(account, filters)) : pageVms.value,
 )
+/** 后端 group_by=platform 的稳定组序；前端仍按当前页可见账号分组，避免筛选后出现空组。 */
+const serverGroupOrder = ref<string[]>([])
+const orderedGroups = computed(() => {
+  const groups = groupAccountsByProvider(visibleVms.value)
+  if (serverGroupOrder.value.length === 0) return groups
+  const rank = new Map(serverGroupOrder.value.map((id, index) => [id, index]))
+  return [...groups].sort(
+    (a, b) => (rank.get(a.platformId) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.platformId) ?? Number.MAX_SAFE_INTEGER),
+  )
+})
+/** 卡片视图按供应商分组展示；表格视图按供应商聚拢排序。 */
+const cardGroups = computed(() => orderedGroups.value)
+const tableVms = computed(() => sortAccountsByProvider(visibleVms.value))
 const selectedVms = computed(() => pageVms.value.filter((account) => selectedIds.value.includes(account.id)))
 const allPageSelected = computed(
   () => pageVms.value.length > 0 && pageVms.value.every((account) => selectedIds.value.includes(account.id)),
@@ -258,11 +272,13 @@ async function loadPage(reset: boolean, cursor?: string) {
         status: authFilterToStatus(filters.auth),
         limit: filters.limit,
         cursor,
+        groupBy: 'platform',
       },
       ctrl.signal,
     )
     if (ctrl.signal.aborted) return
     accounts.merge(data.items)
+    serverGroupOrder.value = data.groups?.map((group) => group.platform_id) ?? []
     const ids = data.items.map((account) => account.id)
     pageIds.value = reset ? ids : [...pageIds.value, ...ids]
     nextCursor.value = data.next_cursor
@@ -769,7 +785,7 @@ watch(
 
         <AccountTable
           v-else-if="showTable"
-          :accounts="visibleVms"
+          :accounts="tableVms"
           :busy="actions.busy"
           :feedback="actions.feedback"
           selectable
@@ -795,39 +811,60 @@ watch(
           @delete="requestConfirm('delete', $event)"
         />
 
-        <div v-else class="accounts-cards">
-          <div v-for="account in visibleVms" :id="`account-${account.id}`" :key="account.id" class="accounts-cards__item">
-            <label class="accounts-cards__select">
-              <input
-                type="checkbox"
-                :checked="selectedIds.includes(account.id)"
-                :aria-label="`选择 ${account.label}`"
-                @change="toggleSelect(account.id, checked($event))"
-              />
-
-            </label>
-            <AccountCard
-              :account="account"
-              :busy-action="actions.busy[account.id] ?? null"
-              :feedback="actions.feedback[account.id] ?? null"
-              show-provider
-              clickable
-              @open="openAccount"
-              @provider="openProvider"
-              @open-job="openJobById"
-              @query-balance="onQueryBalance"
-              @checkin="onCheckin"
-              @login="onLogin"
-              @rename="onRename"
-              @schedule="openSchedule"
-              @refresh="onRefresh"
-              @balances="goBalance"
-              @logs="goRuns"
-              @toggle="onToggle"
-              @revoke="requestConfirm('revoke', $event)"
-              @delete="requestConfirm('delete', $event)"
-            />
-          </div>
+        <div v-else class="account-groups">
+          <section
+            v-for="group in cardGroups"
+            :key="group.platformId"
+            class="account-group"
+            :aria-label="`${group.platformName} 账号分组`"
+          >
+            <header class="account-group__head">
+              <div class="account-group__title">
+                <h2 class="account-group__name">{{ group.platformName }}</h2>
+                <span class="account-group__region small muted">{{ group.platformRegion }}</span>
+                <span class="badge badge--muted">{{ group.items.length }} 个账号</span>
+              </div>
+              <RouterLink
+                class="btn btn--sm btn--ghost"
+                :to="{ name: 'provider-detail', params: { providerId: group.platformId } }"
+              >
+                查看供应商
+                <AppIcon name="arrow-right" :size="13" />
+              </RouterLink>
+            </header>
+            <div class="accounts-cards">
+              <div v-for="account in group.items" :id="`account-${account.id}`" :key="account.id" class="accounts-cards__item">
+                <label class="accounts-cards__select">
+                  <input
+                    type="checkbox"
+                    :checked="selectedIds.includes(account.id)"
+                    :aria-label="`选择 ${account.label}`"
+                    @change="toggleSelect(account.id, checked($event))"
+                  />
+                </label>
+                <AccountCard
+                  :account="account"
+                  :busy-action="actions.busy[account.id] ?? null"
+                  :feedback="actions.feedback[account.id] ?? null"
+                  clickable
+                  @open="openAccount"
+                  @provider="openProvider"
+                  @open-job="openJobById"
+                  @query-balance="onQueryBalance"
+                  @checkin="onCheckin"
+                  @login="onLogin"
+                  @rename="onRename"
+                  @schedule="openSchedule"
+                  @refresh="onRefresh"
+                  @balances="goBalance"
+                  @logs="goRuns"
+                  @toggle="onToggle"
+                  @revoke="requestConfirm('revoke', $event)"
+                  @delete="requestConfirm('delete', $event)"
+                />
+              </div>
+            </div>
+          </section>
         </div>
       </template>
 
@@ -1171,6 +1208,45 @@ watch(
 
 .batch-bar__hint {
   flex: 1 1 100%;
+}
+
+.account-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.account-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.account-group__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.account-group__title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.account-group__name {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 22px;
 }
 
 .accounts-cards {

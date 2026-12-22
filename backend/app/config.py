@@ -113,6 +113,19 @@ class Settings:
     # clamped to max_connections).
     gateway_max_connections: int = 100
     gateway_max_keepalive_connections: int = 20
+    # External notification credentials/endpoints. Secrets are read from the
+    # environment/config only; they are never stored in the database, returned
+    # by an API, logged or written to an error message.
+    feishu_webhook_url: str = ""
+    feishu_webhook_secret: str = ""
+    wechat_webhook_url: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_to: str = ""
+    smtp_use_tls: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -184,4 +197,14 @@ class Settings:
             threadpool_size=_env_int_in_range("HUB_THREADPOOL_SIZE", 100, 1, 1000),
             gateway_max_connections=gateway_max_connections,
             gateway_max_keepalive_connections=gateway_max_keepalive_connections,
+            feishu_webhook_url=os.environ.get("HUB_FEISHU_WEBHOOK_URL", "").strip(),
+            feishu_webhook_secret=os.environ.get("HUB_FEISHU_WEBHOOK_SECRET", "").strip(),
+            wechat_webhook_url=os.environ.get("HUB_WECHAT_WEBHOOK_URL", "").strip(),
+            smtp_host=os.environ.get("HUB_SMTP_HOST", "").strip(),
+            smtp_port=_env_int("HUB_SMTP_PORT", 587),
+            smtp_username=os.environ.get("HUB_SMTP_USERNAME", "").strip(),
+            smtp_password=os.environ.get("HUB_SMTP_PASSWORD", ""),
+            smtp_from=os.environ.get("HUB_SMTP_FROM", "").strip(),
+            smtp_to=os.environ.get("HUB_SMTP_TO", "").strip(),
+            smtp_use_tls=_env_bool("HUB_SMTP_USE_TLS", True),
         )

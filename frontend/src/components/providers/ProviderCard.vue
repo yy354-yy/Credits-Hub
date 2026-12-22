@@ -93,6 +93,7 @@ const authText = computed(() => {
           <span v-if="provider.checkinSupported" class="cap">{{ provider.checkinClaimSupported ? '签到' : '签到查询' }}</span>
           <span v-if="provider.checkinClaimSupported" class="cap">领取</span>
           <span v-if="provider.balanceSupported" class="cap">余额</span>
+          <span v-if="provider.forwardable" class="cap cap--forwardable">可转发</span>
           <span v-if="provider.manualOnly" class="cap cap--muted">仅人工</span>
           <span v-if="!provider.checkinSupported && !provider.balanceSupported && !provider.manualOnly" class="cap cap--muted">
             待接入
@@ -218,6 +219,13 @@ const authText = computed(() => {
 .provider-card__caps .cap--muted {
   color: var(--muted);
   background: transparent;
+}
+
+.provider-card__caps .cap--forwardable {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .provider-card__meta div {

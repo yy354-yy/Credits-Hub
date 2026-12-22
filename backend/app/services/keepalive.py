@@ -59,6 +59,7 @@ def _remind(db: Database, settings, account: dict, reason: str) -> None:
         platform_id=account["platform_id"],
         business_date=today_in("Asia/Shanghai"),
         summary=f"{account['label']} 需要重新授权：{reason}",
+        event="auth.expired",
     )
 
 

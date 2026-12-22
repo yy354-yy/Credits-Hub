@@ -157,6 +157,15 @@ export function supportsBalance(platform: Platform): boolean {
   return hasCapability(platform, 'BALANCE_READ')
 }
 
+/**
+ * 「可转发」分类：可签到且 API 网关能代理。
+ * 最终契约由后端在 /platforms 返回 forwardable / category，前端直接采用。
+ */
+export function isForwardablePlatform(platform: Platform): boolean {
+  if (typeof platform.forwardable === 'boolean') return platform.forwardable
+  return platform.category === 'forwardable'
+}
+
 export function capabilityState(platform: Platform, capability: Capability): CapabilityState {
   if (platform.manual_only || hasCapability(platform, 'MANUAL_ONLY')) {
     return hasCapability(platform, 'MANUAL_ONLY') ? 'MANUAL_ONLY' : 'DENIED'
@@ -196,6 +205,8 @@ export interface ProviderCardVM {
   checkinClaimSupported: boolean
   balanceSupported: boolean
   manualOnly: boolean
+  /** 可转发分类：可签到且 API 网关可代理。 */
+  forwardable: boolean
   disabledReason: string | null
   authModes: string[]
   attentionCount: number
@@ -248,6 +259,7 @@ export function buildProviderCard(
     checkinClaimSupported: supportsCheckinClaim(platform),
     balanceSupported: supportsBalance(platform),
     manualOnly: platform.manual_only,
+    forwardable: isForwardablePlatform(platform),
     disabledReason: platform.disabled_reason,
     authModes: providerAuthModes(own, statuses),
     attentionCount,

@@ -102,8 +102,10 @@ def put_settings(
     notification = None
     if body.notification is not None:
         mode = body.notification.mode or "none"
-        if mode not in {"none", "webhook", "email"}:
-            raise validation_error("notification.mode 必须为 none|webhook|email")
+        if mode not in {"none", "webhook", "email", "feishu", "wechat"}:
+            raise validation_error(
+                "notification.mode 必须为 none|webhook|email|feishu|wechat"
+            )
         notification = {"mode": mode}
         if body.notification.webhook_url:
             parsed = urlparse(body.notification.webhook_url)

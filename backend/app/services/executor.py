@@ -29,6 +29,7 @@ from ..db import repositories as repo
 from ..db.connection import Database
 from ..services import balances
 from ..services import credentials
+from ..services import outbox
 
 # A live job needs both switches (account + platform). The message must name the
 # one that is actually off: "账号/平台设置中开启" left the owner clicking both.
@@ -292,6 +293,51 @@ def execute_claimed(
             "FAILED",
             result=_result("FAILED", safe_reason="内部错误，已记录追踪号"),
             error_code="INTERNAL_ERROR",
+        )
+    _notify_terminal_failure(db, settings, job, account, platform)
+
+
+def _notify_terminal_failure(
+    db: Database, settings, job: dict, account: dict, platform: dict
+) -> None:
+    """Event trigger: terminal abnormal states notify the configured channel.
+
+    Best effort: notification failures must never alter the job result, and an
+    unconfigured channel is a silent no-op.
+    """
+    if not hasattr(settings, "webhook_allowlist"):
+        return
+    alert_states = {"FAILED", "AUTH_REQUIRED", "NEEDS_HUMAN", "EXPIRED", "DRIFT"}
+    try:
+        with db.read() as conn:
+            final_job = repo.get_job(conn, job["id"])
+        if not final_job or final_job["state"] not in alert_states:
+            return
+        state = final_job["state"]
+        reason = ""
+        if final_job.get("result_json"):
+            try:
+                result = json.loads(final_job["result_json"])
+                reason = str(result.get("safe_reason") or "")
+            except (TypeError, ValueError):
+                reason = ""
+        summary = f"{account['label']} {final_job['operation']} {state}"
+        if reason:
+            summary += f"：{reason}"
+        outbox.enqueue_incident(
+            db,
+            settings,
+            kind=f"job_{state.lower()}",
+            account_id=account["id"],
+            platform_id=platform["id"],
+            business_date=final_job["business_date"],
+            summary=summary,
+            event="checkin.failed",
+        )
+    except Exception:  # noqa: BLE001 - never break execution for a notification
+        logger.warning(
+            "terminal job notification failed %s",
+            safe_log_fields({"trace_id": job.get("id", ""), "phase": "OUTBOX"}),
         )
 
 

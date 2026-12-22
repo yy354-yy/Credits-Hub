@@ -138,6 +138,67 @@ def _create_validate_job(
     return job["id"]
 
 
+def _scope_filter(auth: AuthContext, scope: str) -> tuple[int | None, bool]:
+    # scope=mine -> 只看自己的; all -> admin 看全部(含共享池); auto -> admin=all, 普通用户=mine
+    if scope == "all" and auth.is_admin:
+        return None, False
+    if scope == "mine" or not auth.is_admin:
+        return int(auth.user_id or -1), False
+    return None, False
+
+
+def _group_by_platform(conn, payloads: list[dict], *, include_empty: bool = False) -> list[dict]:
+    """Group serialized accounts by provider (stable manifest order).
+
+    Canonical group fields are ``platform_id, display_name, count, items``;
+    legacy ``account_count/accounts`` (and region/unit/forwardable) remain as
+    compatibility fields. Accounts inside ``items`` keep the flat
+    ``account_out`` shape.
+    """
+    by_platform: dict[str, list[dict]] = {}
+    for account in payloads:
+        by_platform.setdefault(account["platform_id"], []).append(account)
+    groups: list[dict] = []
+    known: set[str] = set()
+    for row in repo.list_platforms(conn):
+        platform_id = row["id"]
+        known.add(platform_id)
+        accounts = by_platform.get(platform_id, [])
+        if not accounts and not include_empty:
+            continue
+        groups.append(
+            {
+                "platform_id": platform_id,
+                "display_name": row["display_name"],
+                "region": row["region"],
+                "unit": row["unit"],
+                "forwardable": bool(row.get("forwardable")),
+                "account_count": len(accounts),
+                "accounts": accounts,
+                "count": len(accounts),
+                "items": accounts,
+            }
+        )
+    # Defensive: an account whose platform row disappeared still gets a group.
+    for platform_id, accounts in by_platform.items():
+        if platform_id in known:
+            continue
+        groups.append(
+            {
+                "platform_id": platform_id,
+                "display_name": platform_id,
+                "region": "",
+                "unit": "",
+                "forwardable": False,
+                "account_count": len(accounts),
+                "accounts": accounts,
+                "count": len(accounts),
+                "items": accounts,
+            }
+        )
+    return groups
+
+
 @router.get("")
 def list_accounts(
     request: Request,
@@ -146,32 +207,69 @@ def list_accounts(
     cursor: str | None = None,
     limit: int = 50,
     scope: str = "auto",
+    group_by: str | None = None,
     _auth: AuthContext = Depends(require_session),
 ):
     if limit < 1 or limit > 100:
         raise validation_error("limit 必须在 1–100 之间")
+    if group_by is not None and group_by != "platform":
+        raise validation_error("group_by 只支持 platform")
     try:
         decoded = repo.decode_cursor(cursor)
     except ValueError:
         raise validation_error("cursor 不合法")
     db = get_db(request)
-    # scope=mine -> 只看自己的; all -> admin 看全部(含共享池); auto -> admin=all, 普通用户=mine
-    owner_filter: int | None = None
-    include_shared = False
-    if scope == "all" and _auth.is_admin:
-        owner_filter = None
-    elif scope == "mine" or not _auth.is_admin:
-        owner_filter = int(_auth.user_id or -1)
-        include_shared = False
+    owner_filter, include_shared = _scope_filter(_auth, scope)
     with db.read() as conn:
         items, next_cursor = repo.list_accounts(
             conn, platform_id=platform, status=status, limit=limit, cursor=decoded,
             owner_user_id=owner_filter, include_shared=include_shared,
         )
         payloads = [_account_payload(conn, item) for item in items]
+        response = {
+            "items": payloads,
+            "next_cursor": repo.encode_cursor(*next_cursor) if next_cursor else None,
+        }
+        if group_by == "platform":
+            # Kept alongside items/next_cursor so existing callers keep working.
+            response["groups"] = _group_by_platform(conn, payloads)
+    return response
+
+
+@router.get("/grouped")
+def grouped_accounts(
+    request: Request,
+    platform: str | None = None,
+    status: str | None = None,
+    scope: str = "auto",
+    include_empty: bool = False,
+    _auth: AuthContext = Depends(require_session),
+):
+    """账号按供应商分组（账号管理页）；不破坏原有 /accounts 扁平列表。"""
+    db = get_db(request)
+    owner_filter, include_shared = _scope_filter(_auth, scope)
+    with db.read() as conn:
+        all_items: list[dict] = []
+        cursor = None
+        while True:
+            items, cursor = repo.list_accounts(
+                conn,
+                platform_id=platform,
+                status=status,
+                limit=200,
+                cursor=cursor,
+                owner_user_id=owner_filter,
+                include_shared=include_shared,
+            )
+            all_items.extend(items)
+            if cursor is None:
+                break
+        payloads = [_account_payload(conn, item) for item in all_items]
+        groups = _group_by_platform(conn, payloads, include_empty=include_empty)
     return {
+        "groups": groups,
         "items": payloads,
-        "next_cursor": repo.encode_cursor(*next_cursor) if next_cursor else None,
+        "total": len(payloads),
     }
 
 

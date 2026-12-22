@@ -5,6 +5,7 @@ const props = defineProps<{
   q: string
   binding: string
   region: string
+  forwardable: string
   regions: { value: string; label: string }[]
   total: number
   resultCount: number
@@ -14,10 +15,17 @@ const emit = defineEmits<{
   'update:q': [value: string]
   'update:binding': [value: string]
   'update:region': [value: string]
+  'update:forwardable': [value: string]
   clear: []
 }>()
 
-const hasFilters = () => Boolean(props.q.trim() || props.binding !== 'all' || props.region !== 'all')
+const hasFilters = () =>
+  Boolean(
+    props.q.trim() ||
+      props.binding !== 'all' ||
+      props.region !== 'all' ||
+      props.forwardable !== 'all',
+  )
 </script>
 
 <template>
@@ -43,6 +51,14 @@ const hasFilters = () => Boolean(props.q.trim() || props.binding !== 'all' || pr
         <option value="has">已绑定</option>
         <option value="none">待绑定</option>
         <option value="attention">需处理</option>
+      </select>
+    </label>
+
+    <label class="catalog-select">
+      <span class="sr-only">分类</span>
+      <select class="select" :value="forwardable" @change="emit('update:forwardable', ($event.target as HTMLSelectElement).value)">
+        <option value="all">全部分类</option>
+        <option value="only">可转发</option>
       </select>
     </label>
 

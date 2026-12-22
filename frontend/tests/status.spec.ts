@@ -179,6 +179,28 @@ describe('v2 CLI 授权展示', () => {
     expect(authorizationExpiry('2027-01-01T00:00:00Z', now)?.tone).toBe('muted')
   })
 
+  it('可自动续期的短有效期凭据显示自动续期，过期仍如实告警', () => {
+    const now = Date.parse('2026-12-16T12:00:00Z')
+    const auto = authorizationExpiry('2026-12-17T00:00:00Z', now, true)
+    expect(auto?.tone).toBe('muted')
+    expect(auto?.text).toContain('自动续期')
+    expect(auto?.text).not.toContain('请重新登录')
+    expect(authorizationExpiry(null, now, true)?.text).toContain('自动续期')
+    // 即便可自动续期，真正过期后也不能假装正常。
+    expect(authorizationExpiry('2026-12-15T12:00:00Z', now, true)?.tone).toBe('danger')
+    expect(authorizationExpiry('2026-12-15T12:00:00Z', now, true)?.text).toContain('请重新登录')
+  })
+
+  it('不可自动续期的渠道保留原有临期/过期提示（不回归）', () => {
+    const now = Date.parse('2026-12-16T12:00:00Z')
+    const soon = authorizationExpiry('2026-12-17T00:00:00Z', now, false)
+    expect(soon?.tone).toBe('warning')
+    expect(soon?.text).toContain('登录态将在约 12 小时后过期')
+    const expired = authorizationExpiry('2026-12-15T12:00:00Z', now, false)
+    expect(expired?.tone).toBe('danger')
+    expect(expired?.text).toContain('请重新登录')
+  })
+
   it('CLI 错误如实解释：404 明确说明后端未就绪', () => {
     expect(describeCliAuthError({ status: 409, code: 'CLI_AUTH_MISSING' })).toContain('codebuddy')
     expect(describeCliAuthError({ status: 409, code: 'CLI_AUTH_INVALID' })).toContain('无效')

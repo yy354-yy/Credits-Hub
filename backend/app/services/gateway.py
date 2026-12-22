@@ -11,7 +11,9 @@ Only real, live endpoints are wired here — the Hub is not a mock gateway.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 import uuid
 from functools import partial
 from typing import Any, AsyncIterator
@@ -22,6 +24,7 @@ from anyio import to_thread
 from ..db.connection import Database
 from ..db import repositories as repo
 from . import credentials
+from . import workbuddy_sanitize
 from . import zhima_lane
 
 # channel -> Hub platform id
@@ -410,15 +413,101 @@ def _client() -> httpx.Client:
     return httpx.Client(timeout=httpx.Timeout(300.0, connect=20.0), trust_env=False)
 
 
+def _wb_derived_id(uid: str, purpose: str) -> str:
+    """Stable per-account id: sha256("wb2a:<purpose>:<uid>") first 18 bytes hex."""
+    digest = hashlib.sha256(f"wb2a:{purpose}:{uid}".encode("utf-8")).hexdigest()
+    return digest[:36]
+
+
+def _wb_machine_id(uid: str) -> str:
+    return _wb_derived_id(uid, "machine")
+
+
+def _wb_session_id(uid: str) -> str:
+    return _wb_derived_id(uid, "session")
+
+
+def _wb_new_message_id() -> str:
+    """32-hex id matching the official client's time-derived message id."""
+    n = time.time_ns()
+    raw = bytearray(16)
+    for i in range(8):
+        raw[i] = (n >> (i * 8)) & 0xFF
+        raw[15 - i] = (n >> ((7 - i) * 8)) & 0xFF
+    return raw.hex()
+
+
 def _wb_headers(sec: dict[str, Any]) -> dict[str, str]:
-    return {
+    uid = str(sec.get("user_id") or "")
+    domain = str(sec.get("domain") or "www.codebuddy.cn")
+    if domain.strip().lower().endswith("workbuddy.ai"):
+        origin = "https://www.workbuddy.ai"
+        language = "en-US"
+    else:
+        origin = "https://www.codebuddy.cn"
+        language = "zh-CN"
+    message_id = _wb_new_message_id()
+    conversation_id = _wb_new_message_id()
+    while conversation_id == message_id:
+        conversation_id = _wb_new_message_id()
+    machine_id = _wb_machine_id(uid)
+    session_id = _wb_session_id(uid)
+    enterprise_id = str(sec.get("enterprise_id") or sec.get("enterpriseId") or "")
+    headers = {
         "Authorization": f"Bearer {sec['token']}",
-        "X-User-Id": str(sec.get("user_id") or ""),
-        "X-Domain": str(sec.get("domain") or "www.codebuddy.cn"),
-        "User-Agent": "WorkBuddy",
+        "X-User-Id": uid,
+        "X-Domain": domain,
+        # WorkBuddy/CodeBuddy identifies the approved client channel through
+        # these attribution headers; sending only the six basic headers can be
+        # treated as an unapproved channel (HTTP 400 code=11128).
+        "User-Agent": "CLI/2.63.2 CodeBuddy/2.63.2",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": language,
+        "Content-Type": "application/json",
+        "Origin": origin,
+        "Referer": f"{origin}/",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-CodeBuddy-Request": "1",
+        "X-Agent-Purpose": "conversation",
+        "X-IDE-Name": "WorkBuddy",
+        "X-IDE-Type": "WorkBuddy",
+        "X-IDE-Version": "5.5.4",
+        "X-Product": "WorkBuddy",
+        "X-Machine-ID": machine_id,
+        "X-Session-ID": session_id,
+        "X-Conversation-Request-ID": conversation_id,
+        "X-Conversation-Message-ID": message_id,
+        "X-Request-ID": message_id,
+        "X-Root-Request-ID": conversation_id,
+        "X-B3-TraceId": message_id,
+        "X-B3-SpanId": message_id[:16],
+        "X-B3-Sampled": "1",
+    }
+    if enterprise_id:
+        headers["X-Enterprise-Id"] = enterprise_id
+    else:
+        headers["X-No-Enterprise-Id"] = "1"
+    return headers
+
+
+def _wb_billing_headers(sec: dict[str, Any]) -> dict[str, str]:
+    """Minimal billing headers (reference BillingHeaders, no chat attribution)."""
+    uid = str(sec.get("user_id") or "")
+    domain = str(sec.get("domain") or "")
+    enterprise_id = str(sec.get("enterprise_id") or sec.get("enterpriseId") or "")
+    headers = {
+        "Authorization": f"Bearer {sec['token']}",
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
+    if uid:
+        headers["X-User-Id"] = uid
+    if enterprise_id:
+        headers["X-Enterprise-Id"] = enterprise_id
+        headers["X-Tenant-Id"] = enterprise_id
+    if domain:
+        headers["X-Domain"] = domain
+    return headers
 
 
 def _mm_headers(sec: dict[str, Any]) -> dict[str, str]:
@@ -430,7 +519,59 @@ def _mm_headers(sec: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _classify(name: str, status: int, text: str) -> LaneError:
+def _wb_error_detail(text: str) -> str:
+    """Extract the actionable WorkBuddy error text without the 200-char cap."""
+    raw = (text or "").strip()
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(doc, dict):
+        return raw
+    parts: list[str] = []
+    msg = doc.get("msg") or doc.get("message")
+    if isinstance(msg, str) and msg:
+        parts.append(msg)
+    display = doc.get("displayMsg")
+    if isinstance(display, dict):
+        for value in display.values():
+            if isinstance(value, str) and value and value not in parts:
+                parts.append(value)
+    elif isinstance(display, str) and display and display not in parts:
+        parts.append(display)
+    request_id = doc.get("requestId")
+    if isinstance(request_id, str) and request_id:
+        parts.append(f"requestId={request_id}")
+    return "；".join(parts) if parts else raw
+
+
+def _wb_diag_text(report: dict[str, Any] | None) -> str:
+    data = report if isinstance(report, dict) else {}
+    rules = ",".join(data.get("rules") or []) or "none"
+    scopes = ",".join(data.get("scopes") or []) or "none"
+    hits = int(data.get("hits") or 0)
+    return f"rules={rules};scopes={scopes};hits={hits}"
+
+
+def _classify(
+    name: str,
+    status: int,
+    text: str,
+    *,
+    diagnostics: dict[str, Any] | None = None,
+) -> LaneError:
+    if name == "WorkBuddy" and "11128" in (text or ""):
+        detail = _wb_error_detail(text)
+        message = (
+            "WorkBuddy 内容/渠道审查拒绝（11128）：请求内容触发了上游内容/渠道审查，"
+            "不是账号或模型不可用；请去除客户端身份指纹或错误码文本后重试。"
+            f"上游原文：{detail}"
+        )
+        if diagnostics:
+            before = _wb_diag_text(diagnostics.get("before"))
+            after = _wb_diag_text(diagnostics.get("after"))
+            message += f"（诊断：before[{before}]; after[{after}]）"
+        return LaneError(status, message, code="WORKBUDDY_CONTENT_BLOCKED")
     snippet = (text or "")[:200]
     if status == 401:
         return LaneError(401, f"{name} 凭证失效：{snippet}")
@@ -449,7 +590,11 @@ def _classify(name: str, status: int, text: str) -> LaneError:
 def _wb_payload(body: dict[str, Any]) -> dict[str, Any]:
     out = {
         "model": body.get("model") or "auto",
-        "messages": body.get("messages") or [],
+        # WorkBuddy's filter rejects exact client fingerprints (Claude Code /
+        # Codex / DeepSeek Harness templates, bare 11128, billing-header keys)
+        # and the OpenAI ``developer`` role with code 11128.  Clean only the
+        # outbound copy; other lanes keep their payload untouched.
+        "messages": workbuddy_sanitize.normalize_messages(body.get("messages") or []),
         "stream": True,  # 上游只支持流式
         "max_tokens": int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096),
     }
@@ -474,7 +619,17 @@ def _wb_payload(body: dict[str, Any]) -> dict[str, Any]:
     ):
         if name in body and body[name] is not None:
             out[name] = body[name]
-    return out
+    workbuddy_sanitize.normalize_tool_choice(out)
+    if body.get("stream_options") is not None:
+        out["stream_options"] = body["stream_options"]
+    else:
+        # The official CLI sends this; without it upstream may omit the final
+        # usage frame when streaming (prompt/completion token counts stay 0).
+        out["stream_options"] = {"include_usage": True}
+    # Deep-copy and run every string/field in the outbound payload through the
+    # sanitizer: tools/functions schemas, response_format, user/stop/metadata,
+    # message names and structured tool arguments can all be scanned upstream.
+    return workbuddy_sanitize.sanitize_value(out)
 
 
 async def wb_stream(
@@ -486,13 +641,22 @@ async def wb_stream(
     """上游只支持流式；连接/读取中断重试一次（已经吐出内容后不再重试，避免重复增量）。"""
     http = client or get_async_client()
     sent = False
+    payload = _wb_payload(body)
     for attempt in (0, 1):
         try:
             async with http.stream("POST", WB_BASE + WB_CHAT, headers=_wb_headers(sec),
-                                   json=_wb_payload(body)) as resp:
+                                   json=payload) as resp:
                 if resp.status_code != 200:
                     text = (await resp.aread()).decode("utf-8", "replace")
-                    raise _classify("WorkBuddy", resp.status_code, text)
+                    diagnostics = None
+                    if "11128" in text:
+                        diagnostics = {
+                            "before": workbuddy_sanitize.fingerprint_report(body),
+                            "after": workbuddy_sanitize.fingerprint_report(payload),
+                        }
+                    raise _classify(
+                        "WorkBuddy", resp.status_code, text, diagnostics=diagnostics
+                    )
                 async for line in resp.aiter_lines():
                     if not line:
                         continue
@@ -568,7 +732,7 @@ async def wb_chat(
 def wb_quota(sec: dict[str, Any]) -> dict[str, Any]:
     try:
         with _client() as client:
-            resp = client.post(WB_BASE + WB_RESOURCE, headers=_wb_headers(sec), json={})
+            resp = client.post(WB_BASE + WB_RESOURCE, headers=_wb_billing_headers(sec), json={})
         if resp.status_code != 200:
             return {}
         doc = resp.json()

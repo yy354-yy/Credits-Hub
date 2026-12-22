@@ -5,6 +5,7 @@ from app.db.migrate import LATEST_VERSION
 
 EXPECTED_PATHS = {
     "/api/v1/accounts",
+    "/api/v1/accounts/grouped",
     "/api/v1/authorization/callback",
     "/api/v1/accounts/{account_id}",
     "/api/v1/accounts/{account_id}/authorization",
@@ -32,6 +33,17 @@ EXPECTED_PATHS = {
     "/api/v1/jobs/{job_id}",
     "/api/v1/jobs/{job_id}/cancel",
     "/api/v1/notifications/test",
+    "/api/v1/notifications/channels",
+    "/api/v1/notifications/channels/{channel_id}",
+    "/api/v1/notifications/channels/{channel_id}/test",
+    "/api/v1/notifications/outbox",
+    # 系统公告（事项 19）
+    "/api/v1/announcements",
+    "/api/v1/announcements/active",
+    "/api/v1/announcements/online",
+    "/api/v1/announcements/{announcement_id}",
+    "/api/v1/announcements/{announcement_id}/publish",
+    "/api/v1/announcements/{announcement_id}/offline",
     "/api/v1/platforms",
     "/api/v1/settings",
     "/api/v1/summary",
@@ -50,6 +62,7 @@ EXPECTED_PATHS = {
     "/api/v1/gateway/stats",
     "/api/v1/checkin/config",
     "/api/v1/gateway/channels",
+    "/api/v1/gateway/channel-status",
     "/api/v1/gateway/me",
     # 芝麻通道：手机号 + 短信验证码登录
     "/api/v1/zhima/sms",

@@ -124,6 +124,8 @@ def test_success_stores_encrypted_cli_auth_and_masked_status(settings, case_dir,
         assert status["external_account"] == {"masked_uid": "***6789", "nickname": "测试昵称"}
         assert status["expires_at"] == "2030-03-17T17:46:40Z"
         assert status["auth_status"] == "REVIEW"
+        # 其他渠道保持既有提示语义，不因为有效期临近就标成自动续期。
+        assert status["auto_refresh"] is False
 
     for suffix in ("", "-wal", "-shm"):
         path = settings.db_path.with_name(settings.db_path.name + suffix)

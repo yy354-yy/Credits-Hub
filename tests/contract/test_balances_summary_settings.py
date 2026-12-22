@@ -110,11 +110,17 @@ def test_settings_contract_and_validation(authed):
     assert body["paused"] is False
     assert body["live_enabled_global"] is False
     assert body["retention_days"] == 180
-    assert body["notification"] == {
-        "mode": "none",
-        "configured": False,
-        "webhook_host_allowlist": [],
-    }
+    notification = body["notification"]
+    assert notification["mode"] == "none"
+    assert notification["configured"] is False
+    assert notification["webhook_host_allowlist"] == []
+    assert [item["channel"] for item in notification["channels"]] == [
+        "webhook",
+        "feishu",
+        "email",
+        "wechat",
+    ]
+    assert all(item["configured"] is False for item in notification["channels"])
     assert body["version"] == "internal-v1"
     assert len(body["platform_policy"]) == len(PLATFORMS)
     allowed = {

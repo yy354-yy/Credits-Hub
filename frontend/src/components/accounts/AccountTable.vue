@@ -147,7 +147,7 @@ function checked(event: Event): boolean {
               </span>
               <span v-if="account.authMode" class="cell-sub">{{ account.authMode }}</span>
               <span v-if="account.authExpiry" class="cell-sub" :class="`text--${account.authExpiryTone}`">
-                到期 {{ account.authExpiry }}
+                {{ account.authExpiry }}
               </span>
             </td>
             <td v-if="showBalance && visible('balance')" class="account-table__balance" data-label="余额">

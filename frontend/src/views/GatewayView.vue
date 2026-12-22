@@ -7,6 +7,7 @@ import AppModal from '@/components/AppModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import CopyButton from '@/components/CopyButton.vue'
 import ErrorState from '@/components/ErrorState.vue'
+import EmptyState from '@/components/EmptyState.vue'
 import SkeletonBlock from '@/components/SkeletonBlock.vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import UiCard from '@/components/ui/UiCard.vue'
@@ -28,6 +29,12 @@ import {
 import type { GatewayChannel, GatewayKey } from '@/api/types'
 import { describeError } from '@/utils/status'
 import { formatTimestampRelative } from '@/utils/format'
+import {
+  channelModelsFallback,
+  channelModelsSourceLabel,
+  channelModelsState,
+  visibleGatewayChannels,
+} from '@/utils/gatewayChannels'
 
 const session = useSessionStore()
 const ui = useUiStore()
@@ -67,16 +74,12 @@ const issuedKey = ref<string | null>(null)
 const deleteTarget = ref<GatewayKey | null>(null)
 const deleting = ref(false)
 
-function channelAvailable(channel: GatewayChannel) {
-  return channel.available ?? (channel.accounts > 0)
-}
-
-const availableChannels = computed(() => channels.value.filter(channelAvailable))
+/** 通道状态只展示可用且可转发的通道；workbuddy 等不可代理通道不再出现。 */
+const visibleChannels = computed(() => visibleGatewayChannels(channels.value))
 const enabledKeys = computed(() => keys.value.filter((key) => key.enabled === 1))
-const totalAccounts = computed(() => {
-  const pools = new Map(channels.value.map(c => [c.platform_id, c.accounts]))
-  return [...pools.values()].reduce((sum, count) => sum + count, 0)
-})
+const totalModels = computed(() =>
+  visibleChannels.value.reduce((sum, channel) => sum + channel.models.length, 0),
+)
 
 const filteredKeys = computed(() => {
   const query = search.value.trim().toLowerCase()
@@ -118,13 +121,6 @@ function toggleModels(id: string) {
   expandedChannels.value = expandedChannels.value.includes(id)
     ? expandedChannels.value.filter(value => value !== id)
     : [...expandedChannels.value, id]
-}
-
-function compactTokens(tokens: number): string {
-  if (!tokens) return '0 tok'
-  if (tokens < 1000) return `${tokens} tok`
-  if (tokens < 1_000_000) return `${(tokens / 1000).toFixed(1)}k tok`
-  return `${(tokens / 1_000_000).toFixed(2)}M tok`
 }
 
 function keyChannels(key: GatewayKey): string[] {
@@ -319,8 +315,8 @@ onMounted(async () => {
         <div class="gateway-metric">
           <span class="metric-symbol" aria-hidden="true"><AppIcon name="server" :size="18" /></span>
         <span class="gateway-metric__label">可用通道</span>
-          <strong class="gateway-metric__value tnum">{{ availableChannels.length }}<span class="gateway-metric__unit"> / {{ channels.length }}</span></strong>
-          <span class="gateway-metric__hint">已绑定账号的通道</span>
+          <strong class="gateway-metric__value tnum">{{ visibleChannels.length }}<span class="gateway-metric__unit"> / {{ channels.length }}</span></strong>
+          <span class="gateway-metric__hint">可转发的可用通道</span>
         </div>
         <div class="gateway-metric">
           <span class="metric-symbol" aria-hidden="true"><AppIcon name="key" :size="18" /></span>
@@ -329,10 +325,10 @@ onMounted(async () => {
           <span class="gateway-metric__hint">{{ enabledKeys.length }} 个启用 · {{ keys.length - enabledKeys.length }} 个停用</span>
         </div>
         <div class="gateway-metric">
-          <span class="metric-symbol" aria-hidden="true"><AppIcon name="accounts" :size="18" /></span>
-        <span class="gateway-metric__label">绑定账号</span>
-          <strong class="gateway-metric__value tnum">{{ totalAccounts }}</strong>
-          <span class="gateway-metric__hint">跨 {{ channels.length }} 个通道</span>
+          <span class="metric-symbol" aria-hidden="true"><AppIcon name="layers" :size="18" /></span>
+        <span class="gateway-metric__label">可用模型</span>
+          <strong class="gateway-metric__value tnum">{{ totalModels }}</strong>
+          <span class="gateway-metric__hint">来自 {{ visibleChannels.length }} 个可用通道</span>
         </div>
         <nav class="gateway-quick" aria-label="网关快捷入口">
           <RouterLink v-for="link in quickLinks" :key="link.to" class="gateway-quick__item" :to="link.to">
@@ -346,35 +342,27 @@ onMounted(async () => {
         </nav>
       </div>
 
-      <UiCard title="通道状态" description="点击模型名复制。同名模型按密钥允许的通道顺序路由。">
-        <div class="lane-grid">
+      <UiCard title="通道状态" description="仅展示可用通道。点击模型名复制；同名模型按密钥允许的通道顺序路由。">
+        <EmptyState
+          v-if="visibleChannels.length === 0"
+          icon="server"
+          title="暂无可用通道"
+          text="还没有可转发的可用通道；添加账号并确认供应商支持 API 网关代理后，这里会自动出现。"
+        />
+        <div v-else class="lane-grid">
           <article
-            v-for="channel in channels"
+            v-for="channel in visibleChannels"
             :key="channel.channel"
             class="lane"
-            :class="{ 'lane--off': !channelAvailable(channel) }"
           >
             <div class="lane__head">
               <strong>{{ channelNames[channel.channel] ?? channel.title }}</strong>
-              <UiBadge :tone="channelAvailable(channel) ? 'success' : 'neutral'" dot>
-                {{ channel.forwarding_blocked && channel.accounts ? '转发受阻' : channelAvailable(channel) ? '可用' : '无账号' }}
-              </UiBadge>
-              <RouterLink class="small" :to="`/providers/${channel.platform_id}`">
-                {{ channelAvailable(channel) && !channel.accounts ? '共享通道' : `${channel.accounts} 个账号` }}
-              </RouterLink>
+              <UiBadge tone="success" dot>可用</UiBadge>
             </div>
-            <div v-if="channel.forwarding_blocked" class="lane__pending small">
-              <span>支持签到和余额查询 · 暂无可调用模型</span>
-              <details>
-                <summary>查看转发测试结果</summary>
-                <p>国际站拒绝了网关请求（HTTP 400 · 11128）。以下为测试记录，不能据此判断账号的模型权限。</p>
-                <p>自动选择 · auto</p>
-                <p>限时免费 · DeepSeek V4.1 Flash、Hy4 Flash</p>
-                <p>消耗积分 · MiniMax M4</p>
-                <p>Pro · GPT-6.3-Astra</p>
-              </details>
-            </div>
-            <div v-else class="lane__models">
+            <div v-if="channelModelsState(channel) === 'ok'" class="lane__models">
+              <span v-if="channelModelsSourceLabel(channel)" class="lane__source small muted">
+                {{ channelModelsSourceLabel(channel) }}
+              </span>
               <CopyButton v-for="model in channel.models.slice(0, expandedChannels.includes(channel.channel) ? undefined : 3)"
                 :key="model" :text="channel.platform_id === 'trae_cn' ? channel.channel + '/' + model : model" :label="model" small />
               <button v-if="channel.models.length > 3" class="btn btn--sm btn--ghost" type="button"
@@ -382,15 +370,9 @@ onMounted(async () => {
                 {{ expandedChannels.includes(channel.channel) ? '收起' : `其余 ${channel.models.length - 3} 个` }}
               </button>
             </div>
-            <details v-if="channel.pool && channel.pool.length > 1" class="small muted">
-              <summary>轮转明细</summary>
-              <ul class="lane__pool">
-                <li v-for="member in channel.pool" :key="member.id" class="lane__pool-row">
-                  <span class="lane__pool-label">{{ member.label }}</span>
-                  <span>{{ member.calls }} 次 · {{ compactTokens(member.tokens) }}</span>
-                </li>
-              </ul>
-            </details>
+            <p v-else class="lane__fallback small muted" :title="channel.models_error ?? undefined">
+              {{ channelModelsFallback(channel) }}
+            </p>
           </article>
         </div>
       </UiCard>
@@ -514,16 +496,15 @@ onMounted(async () => {
             <input type="checkbox" v-model="form.allChannels" @change="form.channels = []" />
             <span>全部通道（含以后新增的通道）</span>
           </label>
-          <label v-for="channel in channels" :key="channel.channel" class="channel-pick">
+          <label v-for="channel in visibleChannels" :key="channel.channel" class="channel-pick">
             <input
               type="checkbox"
               :checked="form.channels.includes(channel.channel)"
-              :disabled="form.allChannels || !channelAvailable(channel)"
+              :disabled="form.allChannels"
               @change="toggleChannel(channel.channel)"
             />
             <span>
               <span>{{ channelNames[channel.channel] ?? channel.title }}</span>
-              <span v-if="!channelAvailable(channel)" class="small muted">{{ channel.forwarding_blocked ? '（暂不支持转发）' : '（无账号）' }}</span>
             </span>
           </label>
         </div>
@@ -718,6 +699,21 @@ onMounted(async () => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.lane__fallback {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.lane__source {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  font-size: 11px;
 }
 
 .lane__pool {

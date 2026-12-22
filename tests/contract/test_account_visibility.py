@@ -63,10 +63,23 @@ def test_visible_account_counts(authed):
         assert {item["account_id"] for item in read("balances")["items"]} == expected
         assert authed.get(f"/api/v1/jobs/job-{alice}").status_code == (200 if username == "alice" else 404)
         channels = {c["channel"]: c for c in read("gateway/channels")["channels"]}
-        assert channels["minimax"]["accounts"] == len(expected)
-        assert channels["workbuddy"]["available"]
-        assert channels["workbuddy"]["accounts"] == 0
-        assert not channels["workbuddy"]["pool"]
+        assert all(
+            set(item) == {
+                "channel",
+                "platform_id",
+                "title",
+                "available",
+                "models",
+                "models_status",
+                "models_error",
+            }
+            for item in channels.values()
+        )
+        assert "workbuddy" not in channels
+        assert ("minimax" in channels) == (own is not None)
+        if own is not None:
+            assert channels["minimax"]["models"]
+        assert all(item["available"] is True for item in channels.values())
         points = read("gateway/stats")["points"]
         assert sum(p["accounts"] for p in points) == len(expected)
         for row in rows:
@@ -84,10 +97,11 @@ def test_intl_gateway_status_does_not_enable_routing(authed):
         repo.create_account(conn, account_id="intl-status", platform_id="workbuddy_intl",
                             label="test-intl", auth_status="VALID", enabled=True, eligibility="UNKNOWN")
         conn.execute("UPDATE accounts SET owner_user_id=? WHERE id='intl-status'", (owner,))
-    for name, expected in [("international-owner", 1), ("other-owner", 0)]:
+    for name in ("international-owner", "other-owner"):
         login(authed, name, password)
         rows = authed.get("/api/v1/gateway/channels").json()["channels"]
-        row = next(r for r in rows if r["channel"] == "workbuddy_intl")
-        assert row["accounts"] == expected and row["forwarding_blocked"]
-        assert not row["available"] and not row["models"]
+        # The international lane is not proxyable yet, so it must not be
+        # advertised by channel status at all.
+        assert all(r["channel"] != "workbuddy_intl" for r in rows)
+        assert all(r["platform_id"] not in {"workbuddy_intl", "workbuddy_cn"} for r in rows)
     assert "workbuddy_intl" not in gateway.LANE_PLATFORM

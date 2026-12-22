@@ -34,6 +34,11 @@ MAX_COOKIES = 50
 MAX_VALUE_LENGTH = 8192
 _PROBE_KEY_PREFIX = "auth_probe:"
 _EXTERNAL_KEY_PREFIX = "auth_external:"
+# Platforms whose credentials can be renewed unattended by the scheduler and
+# therefore may be reported as auto-refreshing while healthy.  Keep the list
+# narrow: the status endpoint is also consumed by channels that must retain
+# their existing expiry / re-login hints.
+AUTO_REFRESH_PLATFORMS = frozenset({"zhima_cn"})
 
 
 def _whitelisted_storage_key(key: str) -> bool:
@@ -417,11 +422,23 @@ def session_status(conn: sqlite3.Connection, account: dict) -> dict[str, Any]:
     fmt = row["format"] if row else None
     external = external_account(conn, account["id"]) if fmt == CLI_FORMAT else None
     expires_at = int(row["expires_at"]) if row and row["expires_at"] else None
+    # A healthy credential is "auto-refreshing" only when it is renewable and
+    # the scheduler can see an expiry to schedule against.  Expired/REVIEW/
+    # failed credentials fall back to the normal re-login hints.
+    auto_refresh = bool(
+        fmt == CLI_FORMAT
+        and expires_at is not None
+        and account["platform_id"] in AUTO_REFRESH_PLATFORMS
+        and account["auth_status"] == "VALID"
+        and isinstance(external, dict)
+        and external.get("has_refresh_token")
+    )
     return {
         "account_id": account["id"],
         "auth_status": account["auth_status"],
         "format": fmt,
         "mode": fmt,
+        "auto_refresh": auto_refresh,
         "external_account": (
             {
                 "masked_uid": external.get("masked_uid"),
