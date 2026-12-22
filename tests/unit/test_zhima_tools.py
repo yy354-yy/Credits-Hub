@@ -328,7 +328,7 @@ def test_zhima_anthropic_stream_preserves_tools(settings, monkeypatch):
     captured: list[tuple[str, dict]] = []
     monkeypatch.setattr(lanes, "account_secret", lambda *args, **kwargs: {"token": "tok"})
 
-    def fake_stream(channel, _sec, body):
+    async def fake_stream(channel, _sec, body, *, client=None):
         captured.append((channel, body))
         yield _sse([
             {"choices": [{"delta": {"tool_calls": [{

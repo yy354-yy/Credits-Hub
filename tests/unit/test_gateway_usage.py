@@ -98,7 +98,7 @@ class TestStreamUsageRecorded:
 
         monkeypatch.setattr(lanes, "account_secret", lambda db_, cipher, account: {"token": account["id"]})
 
-        def fake_stream(channel, sec, body):
+        async def fake_stream(channel, sec, body, *, client=None):
             yield b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
             yield (b'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,'
                    b'"total_tokens":15}}\n\n')
@@ -106,16 +106,16 @@ class TestStreamUsageRecorded:
 
         monkeypatch.setattr(lanes, "stream", fake_stream)
 
-        client = make_client(settings)
-        login(client)
-        client.headers.update(auth_headers(client))
-        client.headers["Authorization"] = "Bearer " + key
-        response = client.post(
-            "/v1/chat/completions",
-            json={"model": "wb/auto", "stream": True,
-                  "messages": [{"role": "user", "content": "hi"}]},
-        )
-        assert response.status_code == 200, response.text
+        with make_client(settings) as client:
+            login(client)
+            client.headers.update(auth_headers(client))
+            client.headers["Authorization"] = "Bearer " + key
+            response = client.post(
+                "/v1/chat/completions",
+                json={"model": "wb/auto", "stream": True,
+                      "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert response.status_code == 200, response.text
         with db.read() as conn:
             row = conn.execute(
                 "SELECT tokens_in, tokens_out, stream, status FROM gateway_usage "

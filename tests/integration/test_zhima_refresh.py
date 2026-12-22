@@ -274,17 +274,14 @@ class TestGatewayZhimaRefreshRetry:
         db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
         seen: list[str] = []
 
-        def fake_chat(token, body):
+        async def fake_chat(token, body, *, client=None):
             seen.append(token)
             if token == "old-access-token":
                 raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
             return _ok_chat(token, body)
 
-        monkeypatch.setattr(zhima_lane, "chat", fake_chat)
-        monkeypatch.setattr(
-            zhima_lane,
-            "refresh",
-            lambda record: {
+        async def fake_refresh(record, *, client=None):
+            return {
                 "access_token": "new-access-token",
                 "refresh_token": "new-refresh-token",
                 "uid": record.get("uid"),
@@ -292,8 +289,10 @@ class TestGatewayZhimaRefreshRetry:
                 "domain": record.get("domain"),
                 "kind": record.get("kind"),
                 "expires_at": now_ts() + 7200,
-            },
-        )
+            }
+
+        monkeypatch.setattr(zhima_lane, "achat", fake_chat)
+        monkeypatch.setattr(zhima_lane, "arefresh", fake_refresh)
         with _gateway_client(settings, db) as client:
             response = client.post(
                 "/v1/chat/completions",
@@ -318,20 +317,19 @@ class TestGatewayZhimaRefreshRetry:
         db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
         seen: list[str] = []
 
-        def fake_chat(token, body):
+        async def fake_chat(token, body, *, client=None):
             seen.append(token)
             raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
 
-        monkeypatch.setattr(zhima_lane, "chat", fake_chat)
-        monkeypatch.setattr(
-            zhima_lane,
-            "refresh",
-            lambda record, transport=None: {
+        async def fake_refresh(record, *, client=None):
+            return {
                 "access_token": "new-access-token",
                 "refresh_token": "new-refresh-token",
                 "expires_at": now_ts() + 7200,
-            },
-        )
+            }
+
+        monkeypatch.setattr(zhima_lane, "achat", fake_chat)
+        monkeypatch.setattr(zhima_lane, "arefresh", fake_refresh)
         with _gateway_client(settings, db) as client:
             response = client.post(
                 "/v1/chat/completions",
@@ -356,11 +354,14 @@ class TestGatewayZhimaRefreshRetry:
     def test_refresh_failure_on_401_reports_auth_required(self, settings, monkeypatch):
         db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
 
-        def fake_chat(token, body):
+        async def fake_chat(token, body, *, client=None):
             raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
 
-        monkeypatch.setattr(zhima_lane, "chat", fake_chat)
-        monkeypatch.setattr(zhima_lane, "refresh", lambda record, transport=None: None)
+        async def fake_refresh(record, *, client=None):
+            return None
+
+        monkeypatch.setattr(zhima_lane, "achat", fake_chat)
+        monkeypatch.setattr(zhima_lane, "arefresh", fake_refresh)
         with _gateway_client(settings, db) as client:
             response = client.post(
                 "/v1/chat/completions",
@@ -381,23 +382,22 @@ class TestGatewayZhimaRefreshRetry:
         db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
         seen: list[str] = []
 
-        def fake_stream(token, body):
+        async def fake_stream(token, body, *, client=None):
             seen.append(token)
             if token == "old-access-token":
                 raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
             yield b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
             yield b"data: [DONE]\n\n"
 
-        monkeypatch.setattr(zhima_lane, "stream", fake_stream)
-        monkeypatch.setattr(
-            zhima_lane,
-            "refresh",
-            lambda record, transport=None: {
+        async def fake_refresh(record, *, client=None):
+            return {
                 "access_token": "new-access-token",
                 "refresh_token": "new-refresh-token",
                 "expires_at": now_ts() + 7200,
-            },
-        )
+            }
+
+        monkeypatch.setattr(zhima_lane, "astream", fake_stream)
+        monkeypatch.setattr(zhima_lane, "arefresh", fake_refresh)
         with _gateway_client(settings, db) as client:
             response = client.post(
                 "/v1/chat/completions",

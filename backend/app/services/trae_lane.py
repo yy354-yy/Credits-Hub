@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Iterator
+from typing import AsyncIterator
+
+import httpx
 
 from ..adapters import trae_real
 from . import gateway
@@ -45,7 +47,16 @@ def _payload(channel: str, body: dict) -> dict:
     return payload
 
 
-def _events(channel: str, auth: dict, body: dict, usage: dict) -> Iterator[str]:
+async def _events(
+    channel: str,
+    auth: dict,
+    body: dict,
+    usage: dict,
+    *,
+    state: dict | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[str]:
+    http = client or gateway.get_async_client()
     payload = _payload(channel, body)
     headers = trae_real._headers(auth)
     headers.update({"X-Ide-Token": auth["access_token"], "Accept": "text/event-stream",
@@ -53,12 +64,13 @@ def _events(channel: str, auth: dict, body: dict, usage: dict) -> Iterator[str]:
                     "X-App-Version": auth.get("ide_version") or trae_real.IDE_VERSION})
     seen = False
     finish = None
-    with gateway._client() as http, http.stream("POST", URL, headers=headers, json=payload) as resp:
+    async with http.stream("POST", URL, headers=headers, json=payload) as resp:
         if resp.status_code != 200:
+            await resp.aread()
             status = resp.status_code if 400 <= resp.status_code < 600 else 502
             raise gateway.LaneError(status, f"TRAE 请求失败（HTTP {resp.status_code}）",
                                     code="TRAE_LIMIT" if status == 429 else None)
-        for line in resp.iter_lines():
+        async for line in resp.aiter_lines():
             if not line.startswith("data:"):
                 continue
             raw = line[5:].strip()
@@ -95,7 +107,8 @@ def _events(channel: str, auth: dict, body: dict, usage: dict) -> Iterator[str]:
     if not seen or finish not in ("stop", "length", "content_filter"):
         raise gateway.LaneError(502, "TRAE 未返回正文或响应中断")
     usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-    return finish
+    if state is not None:
+        state["finish"] = finish
 
 
 def _usage():
@@ -107,22 +120,29 @@ def _base(body: dict, kind: str) -> dict:
             "object": kind, "model": body["model"]}
 
 
-def chat(channel: str, auth: dict, body: dict):
+async def chat(channel: str, auth: dict, body: dict, *, client: httpx.AsyncClient | None = None):
     usage = _usage()
+    state: dict = {}
     parts = []
-    events = _events(channel, auth, body, usage)
+    events = _events(channel, auth, body, usage, state=state, client=client)
     while True:
         try:
-            parts.append(next(events))
-        except StopIteration as end:
-            finish = end.value
+            parts.append(await anext(events))
+        except StopAsyncIteration:
+            finish = state.get("finish") or "stop"
             break
     message = {"role": "assistant", "content": "".join(parts)}
     return {**_base(body, "chat.completion"), "usage": usage,
             "choices": [{"index": 0, "message": message, "finish_reason": finish}]}, usage
 
 
-def stream(channel: str, auth: dict, body: dict) -> Iterator[bytes]:
+async def stream(
+    channel: str,
+    auth: dict,
+    body: dict,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[bytes]:
     usage = _usage()
     base = _base(body, "chat.completion.chunk")
 
@@ -132,13 +152,14 @@ def stream(channel: str, auth: dict, body: dict) -> Iterator[bytes]:
             obj["usage"] = usage
         return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
 
-    events = _events(channel, auth, body, usage)
+    state: dict = {}
+    events = _events(channel, auth, body, usage, state=state, client=client)
     first = True
     while True:
         try:
-            text = next(events)
-        except StopIteration as end:
-            yield chunk({}, end.value)
+            text = await anext(events)
+        except StopAsyncIteration:
+            yield chunk({}, state.get("finish") or "stop")
             break
         delta = {"content": text}
         if first:

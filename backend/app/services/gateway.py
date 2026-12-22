@@ -10,11 +10,14 @@ Only real, live endpoints are wired here — the Hub is not a mock gateway.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
-from typing import Any, Iterator
+from functools import partial
+from typing import Any, AsyncIterator
 
 import httpx
+from anyio import to_thread
 
 from ..db.connection import Database
 from ..db import repositories as repo
@@ -238,22 +241,13 @@ def account_secret(db: Database, cipher, account: dict[str, Any]) -> dict[str, A
     }
 
 
-def refresh_zhima_account(
-    db: Database, cipher, account: dict[str, Any], *, actor: str = "gateway"
-) -> dict[str, Any] | None:
-    """Refresh one zhima_cn credential and persist the rotated tokens.
-
-    Returns the fresh record on success, ``None`` when there is no usable
-    refresh token / the upstream refuses the refresh. Tokens never leave this
-    module toward responses or logs.
-    """
+def _load_zhima_record(db: Database, cipher, account: dict[str, Any]):
     with db.read() as conn:
-        record = credentials.load_cli_auth(conn, cipher, account)
-    if record is None:
-        return None
-    fresh = zhima_lane.refresh(record)
-    if not fresh or not fresh.get("access_token"):
-        return None
+        return credentials.load_cli_auth(conn, cipher, account)
+
+
+def _save_zhima_tokens(db: Database, cipher, account: dict[str, Any],
+                       fresh: dict[str, Any], actor: str) -> None:
     with db.write() as conn:
         credentials.save_cli_tokens(
             conn,
@@ -271,6 +265,46 @@ def refresh_zhima_account(
             },
         )
         credentials.clear_probe(conn, account["id"])
+
+
+def refresh_zhima_account(
+    db: Database, cipher, account: dict[str, Any], *, actor: str = "gateway"
+) -> dict[str, Any] | None:
+    """Refresh one zhima_cn credential and persist the rotated tokens.
+
+    Returns the fresh record on success, ``None`` when there is no usable
+    refresh token / the upstream refuses the refresh. Tokens never leave this
+    module toward responses or logs.
+    """
+    record = _load_zhima_record(db, cipher, account)
+    if record is None:
+        return None
+    fresh = zhima_lane.refresh(record)
+    if not fresh or not fresh.get("access_token"):
+        return None
+    _save_zhima_tokens(db, cipher, account, fresh, actor)
+    return fresh
+
+
+async def arefresh_zhima_account(
+    db: Database,
+    cipher,
+    account: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+    actor: str = "gateway",
+) -> dict[str, Any] | None:
+    """Async refresh path used by gateway streams: shared AsyncClient + threadpool DB."""
+    http = client or get_async_client()
+    record = await to_thread.run_sync(_load_zhima_record, db, cipher, account)
+    if record is None:
+        return None
+    fresh = await zhima_lane.arefresh(record, client=http)
+    if not fresh or not fresh.get("access_token"):
+        return None
+    await to_thread.run_sync(
+        partial(_save_zhima_tokens, db, cipher, account, fresh, actor)
+    )
     return fresh
 
 
@@ -312,7 +346,67 @@ def lane_available(db: Database, user_id: int | None, *, own_details_only: bool 
 # --------------------------------------------------------------------------- #
 # HTTP helpers
 # --------------------------------------------------------------------------- #
+# One shared AsyncClient for all /v1/* upstream forwarding. It is created and
+# closed by the application lifespan; request handlers never construct a client.
+_async_client: httpx.AsyncClient | None = None
+
+
+def build_async_client(settings=None) -> httpx.AsyncClient:
+    max_connections = max(1, int(getattr(settings, "gateway_max_connections", 100)))
+    max_keepalive = max(
+        0,
+        min(
+            int(getattr(settings, "gateway_max_keepalive_connections", 20)),
+            max_connections,
+        ),
+    )
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(300.0, connect=20.0),
+        limits=httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+            keepalive_expiry=30.0,
+        ),
+        trust_env=False,
+    )
+
+
+async def init_async_client(settings) -> httpx.AsyncClient:
+    """Create the lifespan-owned shared AsyncClient (once per app start)."""
+    global _async_client
+    if _async_client is not None:
+        await close_async_client()
+    _async_client = build_async_client(settings)
+    return _async_client
+
+
+async def close_async_client() -> None:
+    global _async_client
+    client, _async_client = _async_client, None
+    if client is not None:
+        await client.aclose()
+
+
+def get_async_client() -> httpx.AsyncClient:
+    global _async_client
+    client = _async_client
+    if client is None:
+        # Normal startup creates the client in lifespan. This lazy fallback only
+        # covers callers/tests that invoke the ASGI app without running lifespan;
+        # it still creates one shared client once, never one per request.
+        client = build_async_client()
+        _async_client = client
+    return client
+
+
+def set_async_client(client: httpx.AsyncClient | None) -> None:
+    """Test/helper hook: install a shared client without creating one per call."""
+    global _async_client
+    _async_client = client
+
+
 def _client() -> httpx.Client:
+    """Legacy sync client for unused quota helpers; chat/stream never call it."""
     return httpx.Client(timeout=httpx.Timeout(300.0, connect=20.0), trust_env=False)
 
 
@@ -383,23 +477,28 @@ def _wb_payload(body: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def wb_stream(sec: dict[str, Any], body: dict[str, Any]) -> Iterator[bytes]:
+async def wb_stream(
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[bytes]:
     """上游只支持流式；连接/读取中断重试一次（已经吐出内容后不再重试，避免重复增量）。"""
+    http = client or get_async_client()
     sent = False
     for attempt in (0, 1):
         try:
-            with _client() as client:
-                with client.stream("POST", WB_BASE + WB_CHAT, headers=_wb_headers(sec),
+            async with http.stream("POST", WB_BASE + WB_CHAT, headers=_wb_headers(sec),
                                    json=_wb_payload(body)) as resp:
-                    if resp.status_code != 200:
-                        raise _classify("WorkBuddy", resp.status_code,
-                                        resp.read().decode("utf-8", "replace"))
-                    for line in resp.iter_lines():
-                        if not line:
-                            continue
-                        sent = True
-                        yield (line + "\n\n").encode()
-                    return
+                if resp.status_code != 200:
+                    text = (await resp.aread()).decode("utf-8", "replace")
+                    raise _classify("WorkBuddy", resp.status_code, text)
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    sent = True
+                    yield (line + "\n\n").encode()
+                return
         except LaneError:
             raise
         except httpx.HTTPError as exc:
@@ -407,13 +506,19 @@ def wb_stream(sec: dict[str, Any], body: dict[str, Any]) -> Iterator[bytes]:
                 raise LaneError(
                     502, f"WorkBuddy 连接中断（已重试 1 次）：{exc!r}", retryable=True
                 ) from exc
+            await asyncio.sleep(0.8)
 
 
-def wb_chat(sec: dict[str, Any], body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+async def wb_chat(
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
     text, think, usage, model = [], [], {}, body.get("model") or "auto"
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
-    for piece in wb_stream(sec, body):
+    async for piece in wb_stream(sec, body, client=client):
         for line in piece.decode("utf-8", "replace").splitlines():
             line = line.strip()
             if not line.startswith("data:"):
@@ -644,11 +749,17 @@ def _mm_payload(body: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def mm_stream(sec: dict[str, Any], body: dict[str, Any]) -> Iterator[bytes]:
+async def mm_stream(
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[bytes]:
     payload = _mm_payload(body)
     payload["stream"] = True
     cid = "chatcmpl-" + uuid.uuid4().hex[:12]
     model = payload["model"]
+    http = client or get_async_client()
 
     def chunk(delta: dict[str, Any], finish: str | None = None,
               usage: dict[str, int] | None = None) -> bytes:
@@ -663,89 +774,94 @@ def mm_stream(sec: dict[str, Any], body: dict[str, Any]) -> Iterator[bytes]:
     tool_indexes: dict[int, int] = {}
     next_tool_index = 0
     saw_tool_calls = False
-    with _client() as client:
-        with client.stream("POST", MM_BASE + MM_CHAT, headers=_mm_headers(sec),
+    async with http.stream("POST", MM_BASE + MM_CHAT, headers=_mm_headers(sec),
                            json=payload) as resp:
-            if resp.status_code != 200:
-                raise _classify("MiniMax", resp.status_code, resp.read().decode("utf-8", "replace"))
-            yield chunk({"role": "assistant", "content": ""})
-            for line in resp.iter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if not raw or raw == "[DONE]":
-                    continue
-                try:
-                    ev = json.loads(raw)
-                except Exception:  # noqa: BLE001
-                    continue
-                etype = ev.get("type")
-                if etype == "message_start":
-                    u = (ev.get("message") or {}).get("usage") or {}
-                    usage["prompt_tokens"] = int(u.get("input_tokens") or 0)
-                elif etype == "content_block_start":
-                    block = ev.get("content_block") or {}
-                    if block.get("type") == "tool_use":
-                        try:
-                            block_index = int(ev.get("index", 0) or 0)
-                        except (TypeError, ValueError):
-                            block_index = 0
-                        tool_index = next_tool_index
-                        next_tool_index += 1
-                        tool_indexes[block_index] = tool_index
-                        saw_tool_calls = True
+        if resp.status_code != 200:
+            text = (await resp.aread()).decode("utf-8", "replace")
+            raise _classify("MiniMax", resp.status_code, text)
+        yield chunk({"role": "assistant", "content": ""})
+        async for line in resp.aiter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if not raw or raw == "[DONE]":
+                continue
+            try:
+                ev = json.loads(raw)
+            except Exception:  # noqa: BLE001
+                continue
+            etype = ev.get("type")
+            if etype == "message_start":
+                u = (ev.get("message") or {}).get("usage") or {}
+                usage["prompt_tokens"] = int(u.get("input_tokens") or 0)
+            elif etype == "content_block_start":
+                block = ev.get("content_block") or {}
+                if block.get("type") == "tool_use":
+                    try:
+                        block_index = int(ev.get("index", 0) or 0)
+                    except (TypeError, ValueError):
+                        block_index = 0
+                    tool_index = next_tool_index
+                    next_tool_index += 1
+                    tool_indexes[block_index] = tool_index
+                    saw_tool_calls = True
+                    yield chunk({"tool_calls": [{
+                        "index": tool_index,
+                        "id": str(block.get("id") or ("call_" + uuid.uuid4().hex[:12])),
+                        "type": "function",
+                        "function": {"name": str(block.get("name") or ""), "arguments": ""},
+                    }]})
+                    initial = block.get("input")
+                    if isinstance(initial, dict) and initial:
                         yield chunk({"tool_calls": [{
                             "index": tool_index,
-                            "id": str(block.get("id") or ("call_" + uuid.uuid4().hex[:12])),
-                            "type": "function",
-                            "function": {"name": str(block.get("name") or ""), "arguments": ""},
+                            "function": {"arguments": json.dumps(initial, ensure_ascii=False)},
                         }]})
-                        initial = block.get("input")
-                        if isinstance(initial, dict) and initial:
-                            yield chunk({"tool_calls": [{
-                                "index": tool_index,
-                                "function": {"arguments": json.dumps(initial, ensure_ascii=False)},
-                            }]})
-                elif etype == "content_block_delta":
-                    delta = ev.get("delta") or {}
-                    if delta.get("type") == "text_delta" and delta.get("text"):
-                        yield chunk({"content": delta["text"]})
-                    elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
-                        yield chunk({"reasoning_content": delta["thinking"]})
-                    elif delta.get("type") == "input_json_delta" and delta.get("partial_json"):
-                        try:
-                            block_index = int(ev.get("index", 0) or 0)
-                        except (TypeError, ValueError):
-                            block_index = 0
-                        tool_index = tool_indexes.get(block_index)
-                        if tool_index is not None:
-                            yield chunk({"tool_calls": [{
-                                "index": tool_index,
-                                "function": {"arguments": str(delta["partial_json"])},
-                            }]})
-                elif etype == "message_delta":
-                    u = ev.get("usage") or {}
-                    if u.get("output_tokens") is not None:
-                        usage["completion_tokens"] = int(u.get("output_tokens") or 0)
-                    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-                    raw_stop = (ev.get("delta") or {}).get("stop_reason")
-                    if raw_stop:
-                        finish_reason = _openai_finish_reason(raw_stop, has_tools=saw_tool_calls)
-                    elif saw_tool_calls:
-                        finish_reason = "tool_calls"
-                elif etype == "message_stop":
-                    yield chunk({}, finish_reason or _openai_finish_reason(
-                        None, has_tools=saw_tool_calls
-                    ), usage)
+            elif etype == "content_block_delta":
+                delta = ev.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield chunk({"content": delta["text"]})
+                elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                    yield chunk({"reasoning_content": delta["thinking"]})
+                elif delta.get("type") == "input_json_delta" and delta.get("partial_json"):
+                    try:
+                        block_index = int(ev.get("index", 0) or 0)
+                    except (TypeError, ValueError):
+                        block_index = 0
+                    tool_index = tool_indexes.get(block_index)
+                    if tool_index is not None:
+                        yield chunk({"tool_calls": [{
+                            "index": tool_index,
+                            "function": {"arguments": str(delta["partial_json"])},
+                        }]})
+            elif etype == "message_delta":
+                u = ev.get("usage") or {}
+                if u.get("output_tokens") is not None:
+                    usage["completion_tokens"] = int(u.get("output_tokens") or 0)
+                usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+                raw_stop = (ev.get("delta") or {}).get("stop_reason")
+                if raw_stop:
+                    finish_reason = _openai_finish_reason(raw_stop, has_tools=saw_tool_calls)
+                elif saw_tool_calls:
+                    finish_reason = "tool_calls"
+            elif etype == "message_stop":
+                yield chunk({}, finish_reason or _openai_finish_reason(
+                    None, has_tools=saw_tool_calls
+                ), usage)
     yield b"data: [DONE]\n\n"
 
 
-def mm_chat(sec: dict[str, Any], body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+async def mm_chat(
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
     text, think, model = [], [], body.get("model") or "MiniMax-M3.1-Flash"
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
-    for piece in mm_stream(sec, body):
+    async for piece in mm_stream(sec, body, client=client):
         for line in piece.decode("utf-8", "replace").splitlines():
             line = line.strip()
             if not line.startswith("data:"):
@@ -812,16 +928,29 @@ def mm_quota(sec: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 芝麻通道（短信登录的第三方上游，见 services/zhima_lane.py）
 # --------------------------------------------------------------------------- #
-def zm_stream(sec: dict[str, Any], body: dict[str, Any]) -> Iterator[bytes]:
+async def zm_stream(
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[bytes]:
+    http = client or get_async_client()
     try:
-        yield from zhima_lane.stream(sec["token"], body)
+        async for piece in zhima_lane.astream(sec["token"], body, client=http):
+            yield piece
     except zhima_lane.ZhimaError as exc:
         raise LaneError(exc.status, exc.message) from exc
 
 
-def zm_chat(sec: dict[str, Any], body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+async def zm_chat(
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    http = client or get_async_client()
     try:
-        return zhima_lane.chat(sec["token"], body)
+        return await zhima_lane.achat(sec["token"], body, client=http)
     except zhima_lane.ZhimaError as exc:
         raise LaneError(exc.status, exc.message) from exc
 
@@ -835,31 +964,46 @@ def zm_quota(sec: dict[str, Any]) -> dict[str, Any]:
     return {"models": names} if names else {}
 
 
-def _guard_iter(channel: str, gen: Iterator[bytes]) -> Iterator[bytes]:
+async def _guard_iter(channel: str, gen: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     """把传输层异常收敛成 502：不让 httpx 的断连冒成 500「服务内部错误」。"""
     try:
-        yield from gen
+        async for piece in gen:
+            yield piece
     except LaneError:
         raise
     except httpx.HTTPError as exc:
         raise LaneError(502, f"{LANE_TITLE.get(channel, channel)} 连接中断：{exc!r}",
                         retryable=True) from exc
+    finally:
+        aclose = getattr(gen, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except BaseException:
+                pass
 
 
 # --------------------------------------------------------------------------- #
 # public lane surface
 # --------------------------------------------------------------------------- #
-def chat(channel: str, sec: dict[str, Any], body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+async def chat(
+    channel: str,
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    http = client or get_async_client()
     try:
         if channel in TRAE_FUNCTIONS:
             from . import trae_lane
-            return trae_lane.chat(channel, sec, body)
+            return await trae_lane.chat(channel, sec, body, client=http)
         if channel == "workbuddy":
-            return wb_chat(sec, body)
+            return await wb_chat(sec, body, client=http)
         if channel == "minimax":
-            return mm_chat(sec, body)
+            return await mm_chat(sec, body, client=http)
         if channel == "zhima":
-            return zm_chat(sec, body)
+            return await zm_chat(sec, body, client=http)
     except LaneError:
         raise
     except httpx.HTTPError as exc:
@@ -868,16 +1012,23 @@ def chat(channel: str, sec: dict[str, Any], body: dict[str, Any]) -> tuple[dict[
     raise LaneError(503, f"通道 {channel} 还没有接入转发实现")
 
 
-def stream(channel: str, sec: dict[str, Any], body: dict[str, Any]) -> Iterator[bytes]:
+def stream(
+    channel: str,
+    sec: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[bytes]:
+    http = client or get_async_client()
     if channel in TRAE_FUNCTIONS:
         from . import trae_lane
-        return _guard_iter(channel, trae_lane.stream(channel, sec, body))
+        return _guard_iter(channel, trae_lane.stream(channel, sec, body, client=http))
     if channel == "workbuddy":
-        return _guard_iter(channel, wb_stream(sec, body))
+        return _guard_iter(channel, wb_stream(sec, body, client=http))
     if channel == "minimax":
-        return _guard_iter(channel, mm_stream(sec, body))
+        return _guard_iter(channel, mm_stream(sec, body, client=http))
     if channel == "zhima":
-        return zm_stream(sec, body)
+        return zm_stream(sec, body, client=http)
     raise LaneError(503, f"通道 {channel} 还没有接入转发实现")
 
 

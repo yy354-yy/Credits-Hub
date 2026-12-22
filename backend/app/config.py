@@ -2,6 +2,13 @@
 
 All configuration is read from environment variables documented in CONTRACT.md
 section 2. The module never generates or prints secrets.
+
+Gateway concurrency knobs (defaults preserve safe single-worker SQLite):
+* HUB_THREADPOOL_SIZE (default 100, 1-1000): AnyIO worker threads for sync
+  endpoints / sqlite helpers; applied once at application startup.
+* HUB_GATEWAY_MAX_CONNECTIONS (default 100, 1-1000) and
+  HUB_GATEWAY_MAX_KEEPALIVE_CONNECTIONS (default 20, 0-1000, clamped to max):
+  shared AsyncClient connection pool for /v1/* upstream streaming.
 """
 from __future__ import annotations
 
@@ -96,6 +103,16 @@ class Settings:
     # Gateway usage rows older than this are removed by the daily retention
     # scan (1-3650 days; defaults to 90).
     usage_retention_days: int = 90
+    # AnyIO/FastAPI worker-thread limit for sync endpoints and sync sqlite calls
+    # (1-1000; default 100 instead of AnyIO's 40 so long-running sync work and
+    # DB helpers do not starve async gateway streams).
+    threadpool_size: int = 100
+    # Shared async HTTP pool used by /v1/* upstream forwarding.
+    # max_connections: total concurrent upstream connections (1-1000, default 100).
+    # max_keepalive_connections: idle keep-alive connections (0-1000, default 20;
+    # clamped to max_connections).
+    gateway_max_connections: int = 100
+    gateway_max_keepalive_connections: int = 20
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -127,6 +144,19 @@ class Settings:
             "http://127.0.0.1:8080",
         )
         allowed = tuple(dict.fromkeys((public_origin, *local_origins)))
+        gateway_max_connections = _env_int_in_range(
+            "HUB_GATEWAY_MAX_CONNECTIONS", 100, 1, 1000
+        )
+        gateway_max_keepalive_connections = _env_int_in_range(
+            "HUB_GATEWAY_MAX_KEEPALIVE_CONNECTIONS", 20, 0, 1000
+        )
+        if gateway_max_keepalive_connections > gateway_max_connections:
+            logger.warning(
+                "HUB_GATEWAY_MAX_KEEPALIVE_CONNECTIONS=%d 大于 HUB_GATEWAY_MAX_CONNECTIONS=%d，已按后者封顶",
+                gateway_max_keepalive_connections,
+                gateway_max_connections,
+            )
+            gateway_max_keepalive_connections = gateway_max_connections
 
         return cls(
             db_path=db_path,
@@ -151,4 +181,7 @@ class Settings:
             usage_retention_days=_env_int_in_range(
                 "HUB_USAGE_RETENTION_DAYS", 90, 1, 3650
             ),
+            threadpool_size=_env_int_in_range("HUB_THREADPOOL_SIZE", 100, 1, 1000),
+            gateway_max_connections=gateway_max_connections,
+            gateway_max_keepalive_connections=gateway_max_keepalive_connections,
         )

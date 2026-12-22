@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -20,7 +21,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 
@@ -1032,10 +1033,10 @@ def _fetch_remote_image(url: str) -> tuple[str, bytes]:
         return mime, blob
 
 
-def collect_images(messages: list[Any]) -> tuple[str, list[tuple[str, str, bytes]]]:
-    """把 OpenAI 形态的 messages 拆成（对话文本, [(文件名, mime, 字节)]）。"""
+def _collect_image_urls(messages: list[Any]) -> tuple[str, list[str]]:
+    """Split OpenAI messages into chat text plus ordered image URL/data URIs."""
     prompt_lines: list[str] = []
-    images: list[tuple[str, str, bytes]] = []
+    urls: list[str] = []
     for message in messages or []:
         if not isinstance(message, dict):
             continue
@@ -1080,20 +1081,32 @@ def collect_images(messages: list[Any]) -> tuple[str, list[tuple[str, str, bytes
                         url = str(source.get("url") or "")
             if not url and isinstance(part.get("url"), str):
                 url = part["url"]
-            if not url:
-                continue
-            if url.startswith("data:"):
-                mime, blob = _decode_data_uri(url)
-            elif url.startswith(("http://", "https://")):
-                mime, blob = _fetch_remote_image(url)
-            else:
-                mime, blob = _DEFAULT_IMAGE_MIME, b""
-            if blob:
-                suffix = (mime.split("/")[-1] or "png").replace("jpeg", "jpg")
-                images.append((f"image-{len(images) + 1}.{suffix}", mime, blob))
+            if url:
+                urls.append(url)
         if texts:
             prompt_lines.append(f"{role}：{' '.join(texts)}")
-    return "\n".join(prompt_lines).strip(), images
+    return "\n".join(prompt_lines).strip(), urls
+
+
+def _image_entry(index: int, mime: str, blob: bytes) -> tuple[str, str, bytes]:
+    suffix = (mime.split("/")[-1] or "png").replace("jpeg", "jpg")
+    return f"image-{index}.{suffix}", mime, blob
+
+
+def collect_images(messages: list[Any]) -> tuple[str, list[tuple[str, str, bytes]]]:
+    """把 OpenAI 形态的 messages 拆成（对话文本, [(文件名, mime, 字节)]）。"""
+    prompt, urls = _collect_image_urls(messages)
+    images: list[tuple[str, str, bytes]] = []
+    for url in urls:
+        if url.startswith("data:"):
+            mime, blob = _decode_data_uri(url)
+        elif url.startswith(("http://", "https://")):
+            mime, blob = _fetch_remote_image(url)
+        else:
+            mime, blob = _DEFAULT_IMAGE_MIME, b""
+        if blob:
+            images.append(_image_entry(len(images) + 1, mime, blob))
+    return prompt, images
 
 
 def _ai_headers(access_token: str) -> dict[str, str]:
@@ -1357,9 +1370,895 @@ def stream_vision(
     return relay()
 
 
+# --------------------------------------------------------------------------- #
+# Async gateway path (shared AsyncClient, non-blocking event loop)
+# --------------------------------------------------------------------------- #
+async def arefresh(
+    record: dict[str, Any],
+    *,
+    client: httpx.AsyncClient,
+) -> dict[str, Any] | None:
+    """Async refresh used by the gateway; same rotating-token contract as refresh()."""
+    token = str(record.get("refresh_token") or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:]
+    if not token:
+        return None
+    for endpoint in REFRESH_ENDPOINTS:
+        try:
+            response = await client.post(
+                _url(endpoint),
+                json={"refreshToken": token},
+                headers=_headers(),
+                timeout=45.0,
+            )
+        except httpx.HTTPError:
+            continue
+        if response.status_code != 200:
+            continue
+        try:
+            body = response.json()
+        except ValueError:
+            continue
+        access, new_refresh = _find_tokens(body)
+        if not access:
+            continue
+        return {
+            "access_token": access,
+            "refresh_token": new_refresh or record.get("refresh_token"),
+            "uid": record.get("uid"),
+            "nickname": record.get("nickname"),
+            "domain": record.get("domain") or HOST,
+            "kind": record.get("kind") or "SMS",
+            "expires_at": _jwt_exp(access),
+        }
+    return None
+
+
+async def amodel_alias(
+    access_token: str, *, client: httpx.AsyncClient
+) -> dict[str, str]:
+    """Async displayName -> internal model id lookup with the same 60s cache."""
+    with _ALIAS_LOCK:
+        if _ALIAS["map"] and time.time() - _ALIAS["ts"] < _ALIAS_TTL:
+            return dict(_ALIAS["map"])
+    mapping: dict[str, str] = {}
+    for endpoint in MODELS_ENDPOINTS:
+        try:
+            response = await client.get(
+                _url(endpoint),
+                headers=_headers(_auth(access_token)),
+                timeout=30.0,
+            )
+        except httpx.HTTPError:
+            continue
+        if response.status_code != 200:
+            continue
+        try:
+            body = response.json()
+        except ValueError:
+            continue
+        for item in body.get("data") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if item.get("displayName"):
+                mapping[str(item["displayName"])] = str(item["id"])
+            mapping[str(item["id"])] = str(item["id"])
+        if mapping:
+            break
+    if mapping:
+        with _ALIAS_LOCK:
+            _ALIAS["map"] = dict(mapping)
+            _ALIAS["ts"] = time.time()
+    return mapping
+
+
+async def _aprepare(
+    body: dict[str, Any], access_token: str, *, client: httpx.AsyncClient
+) -> dict[str, Any]:
+    call = dict(body)
+    model = str(call.get("model") or "")
+    if not model:
+        return call
+    try:
+        mapping = await amodel_alias(access_token, client=client)
+    except Exception:  # noqa: BLE001
+        mapping = {}
+    if not mapping:
+        raise ZhimaError(502, "暂时拿不到芝麻的模型清单，请稍后重试", kind="upstream")
+    resolved = mapping.get(model)
+    if not resolved:
+        names = "、".join(sorted(name for name in mapping if not name.startswith("TJ")))
+        raise ZhimaError(400, f"芝麻没有「{model}」这个模型，现有：{names}", kind="input")
+    call["model"] = resolved
+    return call
+
+
+async def _apost_chat(
+    access_token: str,
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient,
+) -> httpx.Response:
+    """Async chat request with the same one-time connection retry as _post_chat."""
+    last: Exception | None = None
+    for attempt in range(2):
+        try:
+            request = client.build_request(
+                "POST",
+                _url(CHAT_ENDPOINTS[0]),
+                json=body,
+                headers=_headers(_auth(access_token)),
+            )
+            return await client.send(request, stream=True)
+        except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+            last = exc
+            if attempt == 0:
+                await asyncio.sleep(0.8)
+                continue
+            break
+        except httpx.HTTPError as exc:
+            raise ZhimaError(502, f"无法连接芝麻上游：{exc!r}") from exc
+    raise ZhimaError(502, f"无法连接芝麻上游：{last!r}")
+
+
+async def _afinish(response: httpx.Response) -> None:
+    try:
+        await response.aclose()
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+async def _afetch_remote_image(
+    url: str, *, client: httpx.AsyncClient
+) -> tuple[str, bytes]:
+    try:
+        response = await client.get(url, timeout=30.0)
+    except httpx.HTTPError:
+        return _DEFAULT_IMAGE_MIME, b""
+    if response.status_code != 200:
+        return _DEFAULT_IMAGE_MIME, b""
+    blob = response.content[:MAX_IMAGE_BYTES]
+    mime = (response.headers.get("content-type") or _DEFAULT_IMAGE_MIME).split(";")[0]
+    return mime, blob
+
+
+async def acollect_images(
+    messages: list[Any], *, client: httpx.AsyncClient
+) -> tuple[str, list[tuple[str, str, bytes]]]:
+    prompt, urls = _collect_image_urls(messages)
+    images: list[tuple[str, str, bytes]] = []
+    for url in urls:
+        if url.startswith("data:"):
+            mime, blob = _decode_data_uri(url)
+        elif url.startswith(("http://", "https://")):
+            mime, blob = await _afetch_remote_image(url, client=client)
+        else:
+            mime, blob = _DEFAULT_IMAGE_MIME, b""
+        if blob:
+            images.append(_image_entry(len(images) + 1, mime, blob))
+    return prompt, images
+
+
+async def _ai_aevents(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    async for line in response.aiter_lines():
+        if not line:
+            continue
+        text = line[5:].strip() if line.lower().startswith("data:") else line.strip()
+        if not text or text == "[DONE]":
+            continue
+        try:
+            event = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+async def _ai_avision_stream(
+    model: str,
+    access_token: str,
+    prompt: str,
+    images: list[tuple[str, str, bytes]],
+    usage_out: dict[str, int] | None = None,
+    *,
+    client: httpx.AsyncClient,
+) -> AsyncIterator[str]:
+    """Async /ai-api vision turn: create session, upload, stream, best-effort delete."""
+    try:
+        mapping = await amodel_alias(access_token, client=client)
+    except Exception:  # noqa: BLE001
+        mapping = {}
+    model_id = mapping.get(model) or model
+    headers = _ai_headers(access_token)
+    session_id = ""
+    try:
+        try:
+            created = await client.post(
+                _url(AI_SESSIONS),
+                json={"llmModelId": model_id, "modelSource": "platform", "appCode": "zhima"},
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            raise ZhimaError(502, f"无法连接芝麻会话接口：{exc!r}") from exc
+        if created.status_code in (401, 403):
+            raise ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+        if created.status_code not in (200, 201):
+            raise ZhimaError(
+                created.status_code,
+                f"芝麻会话创建失败（HTTP {created.status_code}）：{created.text[:200]}",
+            )
+        session_id = str((created.json().get("data") or {}).get("id") or "")
+        if not session_id:
+            raise ZhimaError(502, "芝麻没有返回 sessionId，会话式接口可能改版了")
+
+        resources: list[dict[str, Any]] = []
+        for filename, mime, blob in images:
+            try:
+                uploaded = await client.post(
+                    _url(AI_UPLOAD),
+                    params={"sessionId": session_id},
+                    data={"sessionId": session_id},
+                    files={"file": (filename, blob, mime)},
+                    headers=_headers(_auth(access_token)),
+                )
+            except httpx.HTTPError as exc:
+                raise ZhimaError(502, f"图片上传芝麻失败：{exc!r}") from exc
+            data = (uploaded.json().get("data") or {}) if uploaded.status_code == 200 else {}
+            if not data.get("path"):
+                raise ZhimaError(
+                    502,
+                    f"图片上传芝麻失败（HTTP {uploaded.status_code}）：{uploaded.text[:200]}",
+                )
+            resources.append(
+                {
+                    "resourceId": data.get("resourceId"),
+                    "path": data.get("path"),
+                    "filename": data.get("filename") or filename,
+                    "mimeType": data.get("mimeType") or mime,
+                    "sizeBytes": data.get("sizeBytes") or len(blob),
+                }
+            )
+
+        body = {
+            "sessionId": session_id,
+            "input": prompt or "请描述这张图片。",
+            "inputResources": resources,
+            "eventType": 1,
+            "thinking": False,
+            "stream": True,
+            "appCode": "zhima",
+            "llmModelId": model_id,
+            "modelSource": "platform",
+        }
+        request = client.build_request("POST", _url(AI_CHAT), json=body, headers=headers)
+        response = await client.send(request, stream=True)
+        try:
+            if response.status_code in (401, 403):
+                raise ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+            if response.status_code != 200:
+                detail = (await response.aread()).decode("utf-8", "replace")[:200]
+                raise ZhimaError(
+                    response.status_code,
+                    f"芝麻会话式接口拒绝（HTTP {response.status_code}）：{detail}",
+                )
+            ended_status = ""
+            async for event in _ai_aevents(response):
+                if str(event.get("type") or "") == "ended":
+                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                    ended_status = str(data.get("turnStatus") or "")
+                if usage_out is not None and str(event.get("type") or "") == "context_usage":
+                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                    used = int(data.get("usedTokens") or 0)
+                    if used and not usage_out.get("prompt_tokens"):
+                        usage_out["prompt_tokens"] = used
+                    elif used and used > int(usage_out.get("prompt_tokens") or 0):
+                        usage_out["completion_tokens"] = used - int(
+                            usage_out.get("prompt_tokens") or 0
+                        )
+                piece = _ai_piece(event)
+                if piece:
+                    yield piece
+            if ended_status and ended_status not in ("completed", "success"):
+                raise ZhimaError(
+                    502,
+                    f"芝麻这一轮没有跑完（turnStatus={ended_status}），换个说法或稍后重试",
+                )
+        finally:
+            await _afinish(response)
+    finally:
+        try:
+            await client.post(
+                _url(AI_DELETE),
+                json={"sessionId": session_id},
+                headers=headers,
+                timeout=10.0,
+            )
+        except BaseException:  # noqa: BLE001
+            pass
+
+
+async def _acompat_image_brief(
+    access_token: str,
+    prompt: str,
+    images: list[tuple[str, str, bytes]],
+    *,
+    client: httpx.AsyncClient,
+) -> tuple[str, dict[str, int]]:
+    del prompt
+    parts: list[dict[str, Any]] = []
+    for _filename, mime, blob in _unique_images(images):
+        encoded = base64.b64encode(blob).decode("ascii")
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{mime or _DEFAULT_IMAGE_MIME};base64,{encoded}"
+                },
+            }
+        )
+    parts.append({"type": "text", "text": _vision_brief_prompt()})
+    payload, usage = await achat(
+        access_token,
+        {
+            "model": VISION_MODELS[0],
+            "messages": [{"role": "user", "content": parts}],
+            "stream": False,
+            "max_tokens": 2048,
+        },
+        client=client,
+    )
+    try:
+        content = ((payload.get("choices") or [])[0].get("message") or {}).get("content")
+    except (IndexError, TypeError, AttributeError):
+        content = None
+    description = str(content or "").strip()
+    if not description:
+        raise ZhimaError(502, "qwen 兼容层没有返回图片说明")
+    return description, usage
+
+
+async def _aimage_brief(
+    access_token: str,
+    model: str,
+    prompt: str,
+    images: list[tuple[str, str, bytes]],
+    *,
+    client: httpx.AsyncClient,
+) -> tuple[str, dict[str, int]]:
+    del prompt
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    parts: list[str] = []
+    async for piece in _ai_avision_stream(
+        model,
+        access_token,
+        _vision_brief_prompt(),
+        _unique_images(images),
+        usage,
+        client=client,
+    ):
+        parts.append(piece)
+    description = "".join(parts).strip()
+    if not description:
+        raise ZhimaError(502, "芝麻视觉通道没有返回图片说明")
+    return description, usage
+
+
+async def _aimage_brief_with_fallback(
+    access_token: str,
+    requested_model: str,
+    prompt: str,
+    images: list[tuple[str, str, bytes]],
+    *,
+    client: httpx.AsyncClient,
+) -> tuple[str, dict[str, int], str]:
+    unique = _unique_images(images)
+    candidates: list[tuple[str, Any]] = [
+        (
+            "qwen-compat",
+            lambda: _acompat_image_brief(access_token, prompt, unique, client=client),
+        ),
+        (
+            "qwen-ai-api",
+            lambda: _aimage_brief(
+                access_token, VISION_MODELS[0], prompt, unique, client=client
+            ),
+        ),
+        (
+            "requested-ai-api",
+            lambda: _aimage_brief(access_token, requested_model, prompt, unique, client=client),
+        ),
+    ]
+    errors: list[str] = []
+    auth_error: ZhimaError | None = None
+    for source, runner in candidates:
+        try:
+            description, usage = await runner()
+            if description.strip():
+                return description, usage, source
+            errors.append(f"{source}:empty")
+        except ZhimaError as exc:
+            errors.append(f"{source}:{exc.status}")
+            if exc.status in (401, 403) and auth_error is None:
+                auth_error = exc
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{source}:{type(exc).__name__}")
+    if auth_error is not None:
+        raise auth_error
+    raise ZhimaError(
+        502,
+        "图片识别失败（已尝试 qwen 兼容层、qwen /ai-api、原模型 /ai-api）："
+        + "; ".join(errors)[:500],
+    )
+
+
+async def _abridge_images_to_text(
+    access_token: str,
+    body: dict[str, Any],
+    prompt: str,
+    images: list[tuple[str, str, bytes]],
+    *,
+    client: httpx.AsyncClient,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    description, usage, _source = await _aimage_brief_with_fallback(
+        access_token, str(body.get("model") or ""), prompt, images, client=client
+    )
+    bridged = dict(body)
+    bridged["messages"] = _inject_image_note(
+        _strip_images(body.get("messages") or []), description
+    )
+    return bridged, usage
+
+
+class _SseRelay:
+    """Stateful OpenAI SSE normalizer shared by the async zhima stream."""
+
+    def __init__(self, model: str, vision_usage: dict[str, int]) -> None:
+        self.buffer = ""
+        self.done = False
+        self.saw_finish = False
+        self.saw_tool_calls = False
+        self.usage_merged = False
+        self.model_sent = model
+        self.vision_usage = vision_usage
+        self.stopped = False
+
+    def feed(self, chunk: str) -> list[bytes]:
+        self.buffer += chunk
+        out: list[bytes] = []
+        while "\n" in self.buffer and not self.stopped:
+            line, self.buffer = self.buffer.split("\n", 1)
+            out.extend(self._line(line.strip()))
+        if self.stopped:
+            self.buffer = ""
+        return out
+
+    def finish(self) -> list[bytes]:
+        out: list[bytes] = []
+        if not self.done and not self.stopped:
+            if not self.saw_finish:
+                out.append(
+                    _terminal_chunk(
+                        self.model_sent,
+                        usage=self.vision_usage
+                        if self.vision_usage and not self.usage_merged
+                        else None,
+                        finish_reason="tool_calls" if self.saw_tool_calls else "stop",
+                    )
+                )
+            out.append(b"data: [DONE]\n\n")
+        return out
+
+    def _line(self, line: str) -> list[bytes]:
+        if not line:
+            return []
+        text = line[5:].strip() if line.lower().startswith("data:") else line
+        if not text:
+            return []
+        if text == "[DONE]":
+            out: list[bytes] = []
+            if not self.done:
+                self.done = True
+                if not self.saw_finish:
+                    out.append(
+                        _terminal_chunk(
+                            self.model_sent,
+                            usage=self.vision_usage
+                            if self.vision_usage and not self.usage_merged
+                            else None,
+                            finish_reason="tool_calls" if self.saw_tool_calls else "stop",
+                        )
+                    )
+                out.append(b"data: [DONE]\n\n")
+            return out
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return []
+        if isinstance(obj, dict) and obj.get("error") and "choices" not in obj:
+            self.done = True
+            self.stopped = True
+            return [
+                ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode(),
+                b"data: [DONE]\n\n",
+            ]
+        if (
+            isinstance(obj, dict)
+            and self.vision_usage
+            and not self.usage_merged
+            and isinstance(obj.get("usage"), dict)
+        ):
+            for token_key in ("prompt_tokens", "completion_tokens"):
+                obj["usage"][token_key] = int(obj["usage"].get(token_key) or 0) + int(
+                    self.vision_usage.get(token_key) or 0
+                )
+            obj["usage"]["total_tokens"] = int(obj["usage"].get("prompt_tokens") or 0) + int(
+                obj["usage"].get("completion_tokens") or 0
+            )
+            self.usage_merged = True
+        if isinstance(obj, dict) and "choices" in obj:
+            self.model_sent = obj.get("model") or self.model_sent
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta")
+                if isinstance(delta, dict) and "reasoning" in delta:
+                    delta["reasoning_content"] = delta.pop("reasoning")
+                if isinstance(delta, dict) and delta.get("tool_calls"):
+                    self.saw_tool_calls = True
+                if choices[0].get("finish_reason"):
+                    self.saw_finish = True
+                    if self.saw_tool_calls and choices[0].get("finish_reason") == "stop":
+                        choices[0]["finish_reason"] = "tool_calls"
+                    if self.vision_usage and not self.usage_merged:
+                        obj["usage"] = {
+                            "prompt_tokens": int(self.vision_usage.get("prompt_tokens") or 0),
+                            "completion_tokens": int(
+                                self.vision_usage.get("completion_tokens") or 0
+                            ),
+                            "total_tokens": int(self.vision_usage.get("prompt_tokens") or 0)
+                            + int(self.vision_usage.get("completion_tokens") or 0),
+                        }
+                        self.usage_merged = True
+            return [("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()]
+        piece = _delta_text(obj)
+        out = {
+            "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": self.model_sent,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": piece} if piece else {},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        return [("data: " + json.dumps(out, ensure_ascii=False) + "\n\n").encode()]
+
+
+def _parse_chat_response(
+    raw: str,
+    call_model: str,
+    vision_usage: dict[str, int],
+) -> tuple[dict[str, Any], dict[str, int]]:
+    content: list[str] = []
+    reasoning: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
+    tokens = {"prompt_tokens": 0, "completion_tokens": 0}
+    model = call_model
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith(":"):
+            continue
+        text = line[5:].strip() if line.lower().startswith("data:") else line
+        if not text or text == "[DONE]":
+            continue
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            content.append(text)
+            continue
+        if not isinstance(obj, dict):
+            continue
+        model = obj.get("model") or model
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            if usage.get("prompt_tokens") is not None:
+                tokens["prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+            if usage.get("completion_tokens") is not None:
+                tokens["completion_tokens"] = int(usage.get("completion_tokens") or 0)
+        if obj.get("choices"):
+            choice = obj["choices"][0]
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+            delta = choice.get("delta") or choice.get("message") or {}
+            if isinstance(delta, dict):
+                if delta.get("reasoning_content") or delta.get("reasoning"):
+                    reasoning.append(
+                        str(delta.get("reasoning_content") or delta.get("reasoning"))
+                    )
+                if delta.get("content"):
+                    content.append(str(delta["content"]))
+                _merge_tool_calls(tool_calls, delta.get("tool_calls"))
+        else:
+            piece = _delta_text(obj)
+            if piece:
+                content.append(piece)
+
+    calls = [tool_calls[index] for index in sorted(tool_calls)]
+    for call in calls:
+        if not call.get("id"):
+            call["id"] = "call_" + uuid.uuid4().hex[:12]
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content) or (None if calls else ""),
+    }
+    if calls:
+        message["tool_calls"] = calls
+    if reasoning and not message["content"]:
+        message["content"] = "".join(reasoning)
+    elif reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    for token_key in ("prompt_tokens", "completion_tokens"):
+        tokens[token_key] += int(vision_usage.get(token_key) or 0)
+    final_finish = finish_reason or ("tool_calls" if calls else "stop")
+    if calls and final_finish in {"stop", "end_turn"}:
+        final_finish = "tool_calls"
+    payload = {
+        "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": final_finish,
+        }],
+        "usage": {
+            "prompt_tokens": tokens["prompt_tokens"],
+            "completion_tokens": tokens["completion_tokens"],
+            "total_tokens": tokens["prompt_tokens"] + tokens["completion_tokens"],
+        },
+    }
+    return payload, tokens
+
+
+async def astream_vision(
+    access_token: str,
+    model: str,
+    prompt: str,
+    images: list[tuple[str, str, bytes]],
+    *,
+    client: httpx.AsyncClient,
+) -> AsyncIterator[bytes]:
+    resolved_model = str(model or "")
+    chunk_id = "chatcmpl-" + uuid.uuid4().hex[:12]
+
+    def frame(choices: list[dict[str, Any]], **extra: Any) -> bytes:
+        payload = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": resolved_model,
+            "choices": choices,
+        }
+        payload.update(extra)
+        return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode()
+
+    usage_acc = {"prompt_tokens": 0, "completion_tokens": 0}
+    inner = _ai_avision_stream(
+        resolved_model, access_token, prompt, images, usage_acc, client=client
+    )
+    try:
+        try:
+            first_piece = await anext(inner)
+        except StopAsyncIteration:
+            first_piece = None
+        except ZhimaError as exc:
+            if exc.status in (401, 403):
+                raise
+            yield (
+                "data: "
+                + json.dumps(
+                    {"error": {"message": exc.message, "type": "upstream", "code": exc.status}},
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            ).encode()
+            yield b"data: [DONE]\n\n"
+            return
+        except Exception as exc:  # noqa: BLE001
+            yield (
+                "data: "
+                + json.dumps(
+                    {"error": {"message": f"芝麻会话式接口中断：{exc!r}", "type": "upstream"}},
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            ).encode()
+            yield b"data: [DONE]\n\n"
+            return
+        yield frame(
+            [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]
+        )
+        try:
+            if first_piece is not None:
+                yield frame(
+                    [{"index": 0, "delta": {"content": first_piece}, "finish_reason": None}]
+                )
+            async for piece in inner:
+                yield frame(
+                    [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]
+                )
+        except ZhimaError as exc:
+            yield (
+                "data: "
+                + json.dumps(
+                    {"error": {"message": exc.message, "type": "upstream", "code": exc.status}},
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            ).encode()
+            yield b"data: [DONE]\n\n"
+            return
+        except Exception as exc:  # noqa: BLE001
+            yield (
+                "data: "
+                + json.dumps(
+                    {"error": {"message": f"芝麻会话式接口中断：{exc!r}", "type": "upstream"}},
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            ).encode()
+            yield b"data: [DONE]\n\n"
+            return
+        yield frame(
+            [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            usage={
+                "prompt_tokens": usage_acc["prompt_tokens"],
+                "completion_tokens": usage_acc["completion_tokens"],
+                "total_tokens": usage_acc["prompt_tokens"] + usage_acc["completion_tokens"],
+            },
+        )
+        yield b"data: [DONE]\n\n"
+    finally:
+        try:
+            await inner.aclose()
+        except BaseException:  # noqa: BLE001
+            pass
+
+
+async def astream(
+    access_token: str,
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient,
+) -> AsyncIterator[bytes]:
+    """Async streaming forward preserving the sync stream() wire semantics."""
+    requested = str(body.get("model") or "")
+    prompt, images = await acollect_images(body.get("messages") or [], client=client)
+    vision_usage: dict[str, int] = {}
+    if images and needs_ai_api(requested):
+        if _has_tool_contract(body):
+            body, vision_usage = await _abridge_images_to_text(
+                access_token, body, prompt, images, client=client
+            )
+        else:
+            async for piece in astream_vision(
+                access_token, requested, prompt, images, client=client
+            ):
+                yield piece
+            return
+    call = await _aprepare(body, access_token, client=client)
+    response = await _apost_chat(access_token, call, client=client)
+    try:
+        if response.status_code in (401, 403):
+            raise ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+        if response.status_code != 200:
+            detail = ""
+            try:
+                detail = (await response.aread()).decode("utf-8", "replace")[:200]
+            except Exception:  # noqa: BLE001
+                pass
+            raise _vision_hint(detail, requested) or ZhimaError(
+                response.status_code, f"上游返回 HTTP {response.status_code}：{detail}"
+            )
+        content_type = (response.headers.get("content-type") or "").lower()
+        if "event-stream" not in content_type:
+            raw = (await response.aread()).decode("utf-8", "replace")
+            business = _business_error(raw)
+            if business:
+                raise _vision_hint(business, requested) or ZhimaError(502, business)
+            raise ZhimaError(502, f"上游没有返回事件流：{raw[:200]}")
+        relay = _SseRelay(str(call.get("model") or ""), vision_usage)
+        async for chunk in response.aiter_text():
+            for block in relay.feed(chunk):
+                yield block
+            if relay.stopped:
+                return
+        for block in relay.finish():
+            yield block
+    finally:
+        await _afinish(response)
+
+
+async def achat(
+    access_token: str,
+    body: dict[str, Any],
+    *,
+    client: httpx.AsyncClient,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Async non-streaming path: read upstream SSE and assemble OpenAI JSON."""
+    requested = str(body.get("model") or "")
+    prompt, images = await acollect_images(body.get("messages") or [], client=client)
+    vision_usage: dict[str, int] = {}
+    if images and needs_ai_api(requested):
+        if _has_tool_contract(body):
+            body, vision_usage = await _abridge_images_to_text(
+                access_token, body, prompt, images, client=client
+            )
+        else:
+            tokens = {"prompt_tokens": 0, "completion_tokens": 0}
+            parts: list[str] = []
+            async for piece in _ai_avision_stream(
+                requested, access_token, prompt, images, tokens, client=client
+            ):
+                parts.append(piece)
+            text = "".join(parts)
+            payload = {
+                "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": requested,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": text},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": tokens["prompt_tokens"],
+                    "completion_tokens": tokens["completion_tokens"],
+                    "total_tokens": tokens["prompt_tokens"] + tokens["completion_tokens"],
+                },
+            }
+            return payload, tokens
+    call = await _aprepare(body, access_token, client=client)
+    call["stream"] = True
+    response = await _apost_chat(access_token, call, client=client)
+    try:
+        if response.status_code in (401, 403):
+            raise ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+        if response.status_code != 200:
+            detail = ""
+            try:
+                detail = (await response.aread()).decode("utf-8", "replace")[:200]
+            except Exception:  # noqa: BLE001
+                pass
+            raise _vision_hint(detail, requested) or ZhimaError(
+                response.status_code, f"上游返回 HTTP {response.status_code}：{detail}"
+            )
+        raw = (await response.aread()).decode("utf-8", "replace")
+    finally:
+        await _afinish(response)
+    business = _business_error(raw)
+    if business:
+        raise _vision_hint(business, requested) or ZhimaError(502, business)
+    return _parse_chat_response(raw, str(call.get("model") or ""), vision_usage)
+
+
 __all__ = [
     "PLATFORM_ID",
     "ZhimaError",
+    "achat",
+    "acollect_images",
+    "amodel_alias",
+    "arefresh",
+    "astream",
+    "astream_vision",
     "chat",
     "collect_images",
     "login",

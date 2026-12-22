@@ -6,6 +6,7 @@ model cannot inspect the caller's workspace and answers that it cannot find it.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -181,7 +182,7 @@ def test_openai_response_becomes_anthropic_tool_use():
 
 
 def test_workbuddy_nonstream_chat_collects_tool_calls(monkeypatch):
-    def fake_stream(_sec, _body):
+    async def fake_stream(_sec, _body, *, client=None):
         yield _sse([
             {"model": "auto", "choices": [{"delta": {"tool_calls": [{
                 "index": 0,
@@ -198,7 +199,9 @@ def test_workbuddy_nonstream_chat_collects_tool_calls(monkeypatch):
         ])
 
     monkeypatch.setattr(gateway, "wb_stream", fake_stream)
-    payload, usage = gateway.wb_chat({"token": "test"}, {"model": "auto", "messages": []})
+    payload, usage = asyncio.run(
+        gateway.wb_chat({"token": "test"}, {"model": "auto", "messages": []})
+    )
     message = payload["choices"][0]["message"]
     assert payload["choices"][0]["finish_reason"] == "tool_calls"
     assert message["content"] is None
@@ -210,7 +213,7 @@ def test_workbuddy_nonstream_chat_collects_tool_calls(monkeypatch):
 def test_minimax_chat_maps_anthropic_tool_use(monkeypatch):
     calls: list[dict] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         calls.append(json.loads(request.content))
         events = [
             {"type": "message_start", "message": {"usage": {"input_tokens": 7}}},
@@ -228,17 +231,18 @@ def test_minimax_chat_maps_anthropic_tool_use(monkeypatch):
         text = "".join("event: " + e["type"] + "\ndata: " + json.dumps(e) + "\n\n" for e in events)
         return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
 
-    monkeypatch.setattr(
-        gateway, "_client", lambda: httpx.Client(transport=httpx.MockTransport(handler))
-    )
-    payload, usage = gateway.mm_chat(
-        {"token": "test"},
-        {
-            "model": "MiniMax-M3",
-            "messages": [{"role": "user", "content": "read a.txt"}],
-            "tools": TOOLS,
-            "tool_choice": "auto",
-        },
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(gateway, "get_async_client", lambda: async_client)
+    payload, usage = asyncio.run(
+        gateway.mm_chat(
+            {"token": "test"},
+            {
+                "model": "MiniMax-M3",
+                "messages": [{"role": "user", "content": "read a.txt"}],
+                "tools": TOOLS,
+                "tool_choice": "auto",
+            },
+        )
     )
     assert calls[0]["tools"][0]["name"] == "read_file"
     assert calls[0]["tool_choice"] == {"type": "auto"}
@@ -262,7 +266,7 @@ def test_anthropic_stream_relays_tool_use_and_sends_tools(settings, monkeypatch)
     captured: list[dict] = []
     monkeypatch.setattr(gateway, "account_secret", lambda *args: {"token": "test", "user_id": "u"})
 
-    def fake_stream(_channel, _sec, body):
+    async def fake_stream(_channel, _sec, body, *, client=None):
         captured.append(body)
         yield _sse([
             {"choices": [{"delta": {"tool_calls": [{

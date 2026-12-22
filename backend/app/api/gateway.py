@@ -18,7 +18,9 @@ import uuid
 from typing import Any
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..core.errors import ApiError
@@ -433,6 +435,47 @@ def _attempts(db, cipher, accounts):
             continue
 
 
+async def _attempts_async(db, cipher, accounts):
+    """Async variant: credential loading/decryption runs in the worker threadpool."""
+    for account in accounts[: lanes.MAX_POOL_ATTEMPTS]:
+        try:
+            secret = await run_in_threadpool(
+                lanes.account_secret, db, cipher, account
+            )
+        except lanes.LaneError:
+            continue
+        yield account, secret
+
+
+async def _close_stream(gen) -> None:
+    aclose = getattr(gen, "aclose", None)
+    if aclose is not None:
+        try:
+            await aclose()
+        except BaseException:  # noqa: BLE001
+            pass
+
+
+class _GatewayStreamingResponse(StreamingResponse):
+    """StreamingResponse that always closes the relay generator on disconnect.
+
+    Uvicorn advertises ASGI spec 2.3, so Starlette cancels ``stream_response``
+    as soon as the client disconnects. The cancellation can land while the relay
+    async generator is suspended at a ``yield`` (not inside its own await), in
+    which case the generator body is not resumed and its ``finally`` block would
+    wait for garbage collection. Closing the body iterator here, under a shield,
+    runs the relay's shielded cleanup/logging immediately and releases the
+    upstream response. The same path covers ASGI 2.4 where ``send`` raises.
+    """
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await _close_stream(self.body_iterator)
+
+
 ZHIMA_REAUTH_MESSAGE = "芝麻登录态已失效，请重新用手机号登录"
 
 
@@ -449,24 +492,33 @@ def _retry_secret(secret: dict[str, Any], fresh: dict[str, Any]) -> dict[str, An
     }
 
 
-def _refresh_zhima_or_raise(db, cipher, account, exc: "lanes.LaneError") -> dict[str, Any]:
-    fresh = lanes.refresh_zhima_account(db, cipher, account)
+async def _refresh_zhima_or_raise(
+    db, cipher, account, exc: "lanes.LaneError", *, client
+) -> dict[str, Any]:
+    fresh = await lanes.arefresh_zhima_account(
+        db, cipher, account, client=client
+    )
     if not fresh or not fresh.get("access_token"):
         raise lanes.LaneError(401, ZHIMA_REAUTH_MESSAGE, code="AUTH_REQUIRED") from exc
     return fresh
 
 
-def _chat_with_zhima_refresh(db, cipher, channel: str, account: dict[str, Any],
-                             secret: dict[str, Any], call: dict[str, Any]):
+async def _chat_with_zhima_refresh(db, cipher, channel: str, account: dict[str, Any],
+                                   secret: dict[str, Any], call: dict[str, Any],
+                                   *, client):
     """芝麻 401/403：刷新一次凭据、落库，再重试原请求；仍失败才报重登。"""
     try:
-        return lanes.chat(channel, secret, call)
+        return await lanes.chat(channel, secret, call, client=client)
     except lanes.LaneError as exc:
         if not _zhima_auth_failure(channel, exc):
             raise
-        fresh = _refresh_zhima_or_raise(db, cipher, account, exc)
+        fresh = await _refresh_zhima_or_raise(
+            db, cipher, account, exc, client=client
+        )
         try:
-            return lanes.chat(channel, _retry_secret(secret, fresh), call)
+            return await lanes.chat(
+                channel, _retry_secret(secret, fresh), call, client=client
+            )
         except lanes.LaneError as retry_exc:
             if _zhima_auth_failure(channel, retry_exc):
                 raise lanes.LaneError(
@@ -475,21 +527,29 @@ def _chat_with_zhima_refresh(db, cipher, channel: str, account: dict[str, Any],
             raise
 
 
-def _open_stream_with_zhima_refresh(db, cipher, channel: str, account: dict[str, Any],
-                                    secret: dict[str, Any], call: dict[str, Any]):
+async def _open_stream_with_zhima_refresh(db, cipher, channel: str,
+                                          account: dict[str, Any],
+                                          secret: dict[str, Any],
+                                          call: dict[str, Any], *, client):
     """流式版：在发出第一块之前遇到芝麻 401/403 时刷新并重试一次。"""
-    def _open(sec: dict[str, Any]):
-        gen = lanes.stream(channel, sec, call)
-        return gen, next(gen, b"")
+    async def _open(sec: dict[str, Any]):
+        gen = lanes.stream(channel, sec, call, client=client)
+        try:
+            first = await anext(gen)
+        except StopAsyncIteration:
+            first = b""
+        return gen, first
 
     try:
-        return _open(secret)
+        return await _open(secret)
     except lanes.LaneError as exc:
         if not _zhima_auth_failure(channel, exc):
             raise
-        fresh = _refresh_zhima_or_raise(db, cipher, account, exc)
+        fresh = await _refresh_zhima_or_raise(
+            db, cipher, account, exc, client=client
+        )
         try:
-            return _open(_retry_secret(secret, fresh))
+            return await _open(_retry_secret(secret, fresh))
         except lanes.LaneError as retry_exc:
             if _zhima_auth_failure(channel, retry_exc):
                 raise lanes.LaneError(
@@ -516,8 +576,8 @@ def list_models(request: Request):
 
 
 @router.post("/v1/chat/completions")
-def chat_completions(request: Request, body: dict[str, Any]):
-    key, err = _require_key(request)
+async def chat_completions(request: Request, body: dict[str, Any]):
+    key, err = await run_in_threadpool(_require_key, request)
     if err:
         return err
     db = get_db(request)
@@ -525,34 +585,40 @@ def chat_completions(request: Request, body: dict[str, Any]):
     stream = bool(body.get("stream"))
     started = time.time()
     try:
-        channel, plain, accounts = _resolve(request, key, model)
+        channel, plain, accounts = await run_in_threadpool(
+            _resolve, request, key, model
+        )
     except ApiError as exc:
-        users_service.log_usage(db, key=key, channel="none", account_id=None, model=model,
-                                endpoint="openai", status=exc.status,
-                                ms=int((time.time() - started) * 1000), stream=stream)
+        await run_in_threadpool(
+            users_service.log_usage, db, key=key, channel="none", account_id=None, model=model,
+            endpoint="openai", status=exc.status,
+            ms=int((time.time() - started) * 1000), stream=stream)
         return JSONResponse(exc.to_problem() if hasattr(exc, "to_problem")
                             else {"error": {"message": exc.message, "type": exc.code}},
                             status_code=exc.status)
     call = dict(body)
     call["model"] = plain
     cipher = get_cipher(request)
+    client = lanes.get_async_client()
     if not stream:
         last: Any = None
-        for account, secret in _attempts(db, cipher, accounts):
+        async for account, secret in _attempts_async(db, cipher, accounts):
             try:
-                payload, usage = _chat_with_zhima_refresh(
-                    db, cipher, channel, account, secret, call
+                payload, usage = await _chat_with_zhima_refresh(
+                    db, cipher, channel, account, secret, call, client=client
                 )
             except lanes.LaneError as exc:
                 last = exc
-                users_service.log_usage(db, key=key, channel=channel, account_id=account["id"],
-                                        model=plain, endpoint="openai", status=exc.status,
-                                        ms=int((time.time() - started) * 1000))
-                _retire_account(db, account, exc)
+                await run_in_threadpool(
+                    users_service.log_usage, db, key=key, channel=channel,
+                    account_id=account["id"], model=plain, endpoint="openai",
+                    status=exc.status, ms=int((time.time() - started) * 1000))
+                await run_in_threadpool(_retire_account, db, account, exc)
                 if _should_failover(exc):
                     continue
                 break
-            users_service.log_usage(
+            await run_in_threadpool(
+                users_service.log_usage,
                 db, key=key, channel=channel, account_id=account["id"], model=plain,
                 endpoint="openai", status=200,
                 tokens_in=int(usage.get("prompt_tokens") or 0),
@@ -567,48 +633,56 @@ def chat_completions(request: Request, body: dict[str, Any]):
                             status_code=status)
 
     last = None
-    for account, secret in _attempts(db, cipher, accounts):
+    async for account, secret in _attempts_async(db, cipher, accounts):
         try:
-            gen, first = _open_stream_with_zhima_refresh(
-                db, cipher, channel, account, secret, call
+            gen, first = await _open_stream_with_zhima_refresh(
+                db, cipher, channel, account, secret, call, client=client
             )
         except lanes.LaneError as exc:
             last = exc
-            users_service.log_usage(db, key=key, channel=channel, account_id=account["id"],
-                                    model=plain, endpoint="openai", status=exc.status,
-                                    ms=int((time.time() - started) * 1000), stream=True)
-            _retire_account(db, account, exc)
+            await run_in_threadpool(
+                users_service.log_usage, db, key=key, channel=channel,
+                account_id=account["id"], model=plain, endpoint="openai",
+                status=exc.status, ms=int((time.time() - started) * 1000), stream=True)
+            await run_in_threadpool(_retire_account, db, account, exc)
             if _should_failover(exc):
                 continue
             break
-        except StopIteration:
+        except StopAsyncIteration:
             continue
 
-        def relay(account=account, gen=gen, first=first):
+        async def relay(account=account, gen=gen, first=first):
             usage_acc = {"prompt_tokens": 0, "completion_tokens": 0}
-            _sniff_usage(first, usage_acc)
-            yield first
             status = 200
             try:
-                for block in gen:
-                    _sniff_usage(block, usage_acc)
-                    yield block
-            except lanes.LaneError as exc:
-                status = exc.status
-                detail = {"error": {"message": exc.message, "type": "upstream_error"}}
-                yield ("data: " + json.dumps(detail) + "\n\n").encode()
+                _sniff_usage(first, usage_acc)
+                yield first
+                try:
+                    async for block in gen:
+                        _sniff_usage(block, usage_acc)
+                        yield block
+                except lanes.LaneError as exc:
+                    status = exc.status
+                    detail = {"error": {"message": exc.message, "type": "upstream_error"}}
+                    yield ("data: " + json.dumps(detail) + "\n\n").encode()
             finally:
-                users_service.log_usage(
-                    db, key=key, channel=channel, account_id=account["id"], model=plain,
-                    endpoint="openai", status=status,
-                    tokens_in=usage_acc["prompt_tokens"],
-                    tokens_out=usage_acc["completion_tokens"],
-                    ms=int((time.time() - started) * 1000), stream=True,
-                    touch_key_id=int(key["id"]))
+                # Shield cleanup/logging so a client disconnect still closes the
+                # upstream response and records the request's usage.
+                with anyio.CancelScope(shield=True):
+                    await _close_stream(gen)
+                    await run_in_threadpool(
+                        users_service.log_usage,
+                        db, key=key, channel=channel, account_id=account["id"], model=plain,
+                        endpoint="openai", status=status,
+                        tokens_in=usage_acc["prompt_tokens"],
+                        tokens_out=usage_acc["completion_tokens"],
+                        ms=int((time.time() - started) * 1000), stream=True,
+                        touch_key_id=int(key["id"]))
 
-        return StreamingResponse(relay(), media_type="text/event-stream",
-                                 headers={"X-Hub-Channel": channel,
-                                          "X-Hub-Account": _header_value(account["label"])})
+        return _GatewayStreamingResponse(
+            relay(), media_type="text/event-stream",
+            headers={"X-Hub-Channel": channel,
+                     "X-Hub-Account": _header_value(account["label"])})
     status = int(getattr(last, "status", 502) or 502)
     message = getattr(last, "message", "没有可用账号（凭据都不可用）")
     return JSONResponse({"error": {"message": message, "type": "upstream"}},
@@ -616,8 +690,8 @@ def chat_completions(request: Request, body: dict[str, Any]):
 
 
 @router.post("/v1/messages")
-def messages(request: Request, body: dict[str, Any]):
-    key, err = _require_key(request)
+async def messages(request: Request, body: dict[str, Any]):
+    key, err = await run_in_threadpool(_require_key, request)
     if err:
         return err
     db = get_db(request)
@@ -626,33 +700,39 @@ def messages(request: Request, body: dict[str, Any]):
     stream = bool(openai_body.get("stream"))
     started = time.time()
     try:
-        channel, plain, accounts = _resolve(request, key, model)
+        channel, plain, accounts = await run_in_threadpool(
+            _resolve, request, key, model
+        )
     except ApiError as exc:
-        users_service.log_usage(db, key=key, channel="none", account_id=None, model=model,
-                                endpoint="anthropic", status=exc.status,
-                                ms=int((time.time() - started) * 1000), stream=stream)
+        await run_in_threadpool(
+            users_service.log_usage, db, key=key, channel="none", account_id=None, model=model,
+            endpoint="anthropic", status=exc.status,
+            ms=int((time.time() - started) * 1000), stream=stream)
         return JSONResponse({"type": "error", "error": {"type": exc.code, "message": exc.message}},
                             status_code=exc.status)
     call = dict(openai_body)
     call["model"] = plain
     cipher = get_cipher(request)
+    client = lanes.get_async_client()
     if not stream:
         last: Any = None
-        for account, secret in _attempts(db, cipher, accounts):
+        async for account, secret in _attempts_async(db, cipher, accounts):
             try:
-                payload, usage = _chat_with_zhima_refresh(
-                    db, cipher, channel, account, secret, call
+                payload, usage = await _chat_with_zhima_refresh(
+                    db, cipher, channel, account, secret, call, client=client
                 )
             except lanes.LaneError as exc:
                 last = exc
-                users_service.log_usage(db, key=key, channel=channel, account_id=account["id"],
-                                        model=plain, endpoint="anthropic", status=exc.status,
-                                        ms=int((time.time() - started) * 1000))
-                _retire_account(db, account, exc)
+                await run_in_threadpool(
+                    users_service.log_usage, db, key=key, channel=channel,
+                    account_id=account["id"], model=plain, endpoint="anthropic",
+                    status=exc.status, ms=int((time.time() - started) * 1000))
+                await run_in_threadpool(_retire_account, db, account, exc)
                 if _should_failover(exc):
                     continue
                 break
-            users_service.log_usage(
+            await run_in_threadpool(
+                users_service.log_usage,
                 db, key=key, channel=channel, account_id=account["id"], model=plain,
                 endpoint="anthropic", status=200,
                 tokens_in=int(usage.get("prompt_tokens") or 0),
@@ -667,7 +747,7 @@ def messages(request: Request, body: dict[str, Any]):
                             status_code=status)
 
     # Anthropic streaming: relay OpenAI chunks inside Anthropic events.
-    def anthropic_events(chunks, usage_acc):
+    async def anthropic_events(chunks, usage_acc):
         yield ('event: message_start\ndata: ' + json.dumps({
             "type": "message_start",
             "message": {"id": "msg_" + uuid.uuid4().hex[:12], "type": "message",
@@ -690,7 +770,7 @@ def messages(request: Request, body: dict[str, Any]):
             current_kind = None
             current_tool = None
 
-        for piece in chunks:
+        async for piece in chunks:
             _sniff_usage(piece, usage_acc)
             for line in piece.decode("utf-8", "replace").splitlines():
                 line = line.strip()
@@ -707,7 +787,8 @@ def messages(request: Request, body: dict[str, Any]):
                 delta = choice.get("delta") or {}
                 if delta.get("reasoning_content"):
                     if current_kind != "thinking":
-                        yield from stop_current()
+                        for event in stop_current():
+                            yield event
                         block_index += 1
                         current_kind = "thinking"
                         yield 'event: content_block_start\ndata: ' + json.dumps(
@@ -720,7 +801,8 @@ def messages(request: Request, body: dict[str, Any]):
                         ensure_ascii=False) + "\n\n"
                 if delta.get("content"):
                     if current_kind != "text":
-                        yield from stop_current()
+                        for event in stop_current():
+                            yield event
                         block_index += 1
                         current_kind = "text"
                         yield 'event: content_block_start\ndata: ' + json.dumps(
@@ -739,7 +821,8 @@ def messages(request: Request, body: dict[str, Any]):
                         tool_index = 0
                     function = call.get("function") if isinstance(call.get("function"), dict) else {}
                     if current_kind != "tool" or current_tool != tool_index:
-                        yield from stop_current()
+                        for event in stop_current():
+                            yield event
                         block_index += 1
                         current_kind = "tool"
                         current_tool = tool_index
@@ -769,7 +852,8 @@ def messages(request: Request, body: dict[str, Any]):
                         stop_reason = "tool_use" if saw_tool else "end_turn"
                     elif finish == "content_filter":
                         stop_reason = "end_turn"
-        yield from stop_current()
+        for event in stop_current():
+            yield event
         # Anthropic clients (Claude Code / Codex) decide whether to execute a
         # tool by inspecting stop_reason.  A few upstreams send finish_reason
         # "stop" together with tool_calls, so the presence of a tool_use block
@@ -786,48 +870,58 @@ def messages(request: Request, body: dict[str, Any]):
         yield 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
 
     last: Any = None
-    for account, secret in _attempts(db, cipher, accounts):
+    async for account, secret in _attempts_async(db, cipher, accounts):
         try:
-            gen, first = _open_stream_with_zhima_refresh(
-                db, cipher, channel, account, secret, call
+            gen, first = await _open_stream_with_zhima_refresh(
+                db, cipher, channel, account, secret, call, client=client
             )
         except lanes.LaneError as exc:
             last = exc
-            users_service.log_usage(db, key=key, channel=channel, account_id=account["id"],
-                                    model=plain, endpoint="anthropic", status=exc.status,
-                                    ms=int((time.time() - started) * 1000), stream=True)
-            _retire_account(db, account, exc)
+            await run_in_threadpool(
+                users_service.log_usage, db, key=key, channel=channel,
+                account_id=account["id"], model=plain, endpoint="anthropic",
+                status=exc.status, ms=int((time.time() - started) * 1000), stream=True)
+            await run_in_threadpool(_retire_account, db, account, exc)
             if _should_failover(exc):
                 continue
             break
-        except StopIteration:
+        except StopAsyncIteration:
             continue
 
-        def _chain(head: bytes, rest):
-            yield head
-            yield from rest
+        async def _chain(head: bytes, rest):
+            try:
+                yield head
+                async for piece in rest:
+                    yield piece
+            finally:
+                await _close_stream(rest)
 
-        def relay(account=account, gen=gen, first=first):
+        async def relay(account=account, gen=gen, first=first):
             usage_acc = {"prompt_tokens": 0, "completion_tokens": 0}
             status = 200
             try:
-                yield from anthropic_events(_chain(first, gen), usage_acc)
+                async for event in anthropic_events(_chain(first, gen), usage_acc):
+                    yield event
             except lanes.LaneError as exc:
                 status = exc.status
                 detail = {"error": {"message": exc.message, "type": "upstream_error"}}
                 yield "event: error\ndata: " + json.dumps({"type": "error", **detail}) + "\n\n"
             finally:
-                users_service.log_usage(
-                    db, key=key, channel=channel, account_id=account["id"], model=plain,
-                    endpoint="anthropic", status=status,
-                    tokens_in=usage_acc["prompt_tokens"],
-                    tokens_out=usage_acc["completion_tokens"],
-                    ms=int((time.time() - started) * 1000), stream=True,
-                    touch_key_id=int(key["id"]))
+                with anyio.CancelScope(shield=True):
+                    await _close_stream(gen)
+                    await run_in_threadpool(
+                        users_service.log_usage,
+                        db, key=key, channel=channel, account_id=account["id"], model=plain,
+                        endpoint="anthropic", status=status,
+                        tokens_in=usage_acc["prompt_tokens"],
+                        tokens_out=usage_acc["completion_tokens"],
+                        ms=int((time.time() - started) * 1000), stream=True,
+                        touch_key_id=int(key["id"]))
 
-        return StreamingResponse(relay(), media_type="text/event-stream",
-                                 headers={"X-Hub-Channel": channel,
-                                          "X-Hub-Account": _header_value(account["label"])})
+        return _GatewayStreamingResponse(
+            relay(), media_type="text/event-stream",
+            headers={"X-Hub-Channel": channel,
+                     "X-Hub-Account": _header_value(account["label"])})
     status = int(getattr(last, "status", 502) or 502)
     message = getattr(last, "message", "没有可用账号（凭据都不可用）")
     return JSONResponse({"type": "error",

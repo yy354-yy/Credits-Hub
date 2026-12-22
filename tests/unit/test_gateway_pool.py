@@ -158,7 +158,7 @@ class TestFailover:
 
         monkeypatch.setattr(lanes, "account_secret", lambda db_, cipher, account: {"token": account["id"]})
 
-        def fake_chat(channel, sec, body):
+        async def fake_chat(channel, sec, body, *, client=None):
             tried.append(sec["token"])
             if len(tried) == 1:
                 raise lanes.LaneError(401, "账号过期了")
@@ -171,8 +171,9 @@ class TestFailover:
             )
 
         monkeypatch.setattr(lanes, "chat", fake_chat)
-        response = client.post("/v1/chat/completions",
-                               json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
+        with client:
+            response = client.post("/v1/chat/completions",
+                                   json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
         assert response.status_code == 200, response.text
         assert response.json()["choices"][0]["message"]["content"] == "ok"
         assert len(tried) == 2, "应该换过账号"
@@ -189,13 +190,14 @@ class TestFailover:
         monkeypatch.setattr(lanes, "account_secret", lambda db_, cipher, account: {"token": account["id"]})
         calls = {"n": 0}
 
-        def fake_chat(channel, sec, body):
+        async def fake_chat(channel, sec, body, *, client=None):
             calls["n"] += 1
             raise lanes.LaneError(429, "上游限流")
 
         monkeypatch.setattr(lanes, "chat", fake_chat)
-        response = client.post("/v1/chat/completions",
-                               json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
+        with client:
+            response = client.post("/v1/chat/completions",
+                                   json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
         assert response.status_code == 429
         assert "限流" in response.text
         assert calls["n"] >= 2
@@ -207,13 +209,14 @@ class TestFailover:
         monkeypatch.setattr(lanes, "account_secret", lambda db_, cipher, account: {"token": account["id"]})
         calls = {"n": 0}
 
-        def fake_chat(channel, sec, body):
+        async def fake_chat(channel, sec, body, *, client=None):
             calls["n"] += 1
             raise lanes.LaneError(400, "模型不存在")
 
         monkeypatch.setattr(lanes, "chat", fake_chat)
-        response = client.post("/v1/chat/completions",
-                               json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
+        with client:
+            response = client.post("/v1/chat/completions",
+                                   json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
         assert response.status_code == 400
         assert calls["n"] == 1
 
@@ -224,7 +227,7 @@ class TestFailover:
         retiring = lanes.pool_accounts(db, 1, "workbuddy")[0]["id"]
         monkeypatch.setattr(lanes, "account_secret", lambda db_, cipher, account: {"token": account["id"]})
 
-        def fake_chat(channel, sec, body):
+        async def fake_chat(channel, sec, body, *, client=None):
             if sec["token"] == retiring:
                 raise lanes.LaneError(401, "账号凭据过期")
             return (
@@ -236,8 +239,9 @@ class TestFailover:
             )
 
         monkeypatch.setattr(lanes, "chat", fake_chat)
-        client.post("/v1/chat/completions",
-                    json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
+        with client:
+            client.post("/v1/chat/completions",
+                        json={"model": "wb/auto", "messages": [{"role": "user", "content": "hi"}]})
         with db.read() as conn:
             status = conn.execute("SELECT auth_status FROM accounts WHERE id=?",
                                   (retiring,)).fetchone()["auth_status"]

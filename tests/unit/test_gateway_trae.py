@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -15,12 +16,27 @@ AUTH = {"access_token": "unit-test", "uid": "test"}
 def upstream(monkeypatch, events):
     calls = []
 
-    def handler(req):
+    async def handler(req):
         calls.append(json.loads(req.content))
         return httpx.Response(200, text="".join("data: " + json.dumps(e) + "\n\n" for e in events))
 
-    monkeypatch.setattr(gateway, "_client", lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(gateway, "get_async_client", lambda: async_client)
+    monkeypatch.setattr(
+        gateway, "build_async_client", lambda settings: async_client
+    )
     return calls
+
+
+def _run_chat(*args, **kwargs):
+    return asyncio.run(gateway.chat(*args, **kwargs))
+
+
+def _collect_stream(*args, **kwargs):
+    async def collect():
+        return [piece async for piece in gateway.stream(*args, **kwargs)]
+
+    return asyncio.run(collect())
 
 
 def test_shared_trae_routes(settings, monkeypatch):
@@ -64,8 +80,8 @@ def test_shared_trae_routes(settings, monkeypatch):
 ])
 def test_invalid_response(monkeypatch, events, status):
     upstream(monkeypatch, events)
-    for run in [lambda: gateway.chat("traecode", AUTH, BODY),
-                lambda: list(gateway.stream("traework", AUTH, BODY))]:
+    for run in [lambda: _run_chat("traecode", AUTH, BODY),
+                lambda: _collect_stream("traework", AUTH, BODY)]:
         with pytest.raises(gateway.LaneError) as error:
             run()
         assert error.value.status == status
@@ -75,6 +91,6 @@ def test_unsupported_input(monkeypatch):
     calls = upstream(monkeypatch, [])
     for extra in ({"model": "unknown"}, {"tools": [{}]}, {"messages": []}):
         with pytest.raises(gateway.LaneError) as error:
-            gateway.chat("traecode", AUTH, {**BODY, **extra})
+            _run_chat("traecode", AUTH, {**BODY, **extra})
         assert error.value.status == 400
     assert not calls
