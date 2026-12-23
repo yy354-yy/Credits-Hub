@@ -45,9 +45,9 @@ def test_migration_011_adds_account_ids_on_fresh_and_upgrade(tmp_path):
     from app.db.connection import Database
     from app.db.migrate import LATEST_VERSION, migrate, schema_version
 
-    assert LATEST_VERSION == 11
+    assert LATEST_VERSION == 12
     db = Database(tmp_path / "fresh.sqlite")
-    assert migrate(db) == 11
+    assert migrate(db) == 12
     with db.write() as conn:
         assert "account_ids" in {
             row[1] for row in conn.execute("PRAGMA table_info(gateway_keys)").fetchall()
@@ -62,15 +62,20 @@ def test_migration_011_adds_account_ids_on_fresh_and_upgrade(tmp_path):
         )
         # Simulate a database that stopped at schema version 10.
         conn.execute("ALTER TABLE gateway_keys DROP COLUMN account_ids")
-        conn.execute("DELETE FROM schema_version WHERE version=11")
+        conn.execute("DROP INDEX IF EXISTS ix_auth_sessions_owner")
+        conn.execute("ALTER TABLE auth_sessions DROP COLUMN owner_user_id")
+        conn.execute("DELETE FROM schema_version WHERE version>=11")
     assert schema_version(db=db) == 10
-    assert migrate(db) == 11
+    assert migrate(db) == 12
     with db.read() as conn:
         row = conn.execute(
             "SELECT account_ids, channels FROM gateway_keys WHERE name='legacy'"
         ).fetchone()
         assert row["account_ids"] == ""
         assert row["channels"] == "workbuddy"
+        assert "owner_user_id" in {
+            r[1] for r in conn.execute("PRAGMA table_info(auth_sessions)").fetchall()
+        }
 
 
 def test_create_key_with_account_ids_dedupes_and_list_exposes_list(authed):

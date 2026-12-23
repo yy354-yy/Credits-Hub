@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from ..core.errors import ApiError
 from ..core.ids import new_account_id
 from ..db import repositories as repo
-from ..services import credentials, ownership, zhima_lane
+from ..services import credentials, zhima_lane
 from .deps import AuthContext, get_cipher, get_db, require_csrf, require_session
 
 router = APIRouter(prefix="/zhima", tags=["zhima"])
@@ -72,8 +72,23 @@ def login(request: Request, body: LoginBody, auth: AuthContext = Depends(require
         raise ApiError("UPSTREAM", exc.message, exc.status if exc.status >= 400 else 502) from exc
 
     mask = _mask(phone)
+    owner_user_id = None if auth.is_admin else int(auth.user_id or 0) or None
     with db.write() as conn:
-        account = repo.get_account_by_label(conn, PLATFORM_ID, mask)
+        # 只复用自己（管理员：共享池）的同 mask 账号；不要因为尾号相同就
+        # 把别人的私有账号改绑成自己的（或覆盖别人的凭据）。
+        if auth.is_admin:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND label=? "
+                "AND owner_user_id IS NULL",
+                (PLATFORM_ID, mask),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND label=? "
+                "AND owner_user_id=?",
+                (PLATFORM_ID, mask, owner_user_id),
+            ).fetchone()
+        account = dict(row) if row is not None else None
         if account is None:
             account_id = new_account_id()
             repo.create_account(
@@ -84,6 +99,7 @@ def login(request: Request, body: LoginBody, auth: AuthContext = Depends(require
                 auth_status="VALID",
                 enabled=False,
                 eligibility="UNKNOWN",
+                owner_user_id=owner_user_id,
             )
             repo.update_account(conn, account_id, live_enabled=0)
             account = repo.get_account(conn, account_id)
@@ -96,9 +112,6 @@ def login(request: Request, body: LoginBody, auth: AuthContext = Depends(require
         repo.audit(conn, "zhima.login", account_id,
                    f"手机号 {mask} 短信登录成功；不记录 token", actor=auth.username)
 
-    # 普通用户登录的账号归自己；管理员的保持共享（owner NULL）。
-    if not auth.is_admin:
-        ownership.claim_account(db, account_id, auth.user_id)
     return {"account_id": account_id, "label": mask, "auth_status": "VALID"}
 
 
@@ -143,12 +156,25 @@ def list_models(request: Request, account_id: str | None = None,
     with db.read() as conn:
         if account_id:
             account = repo.get_account(conn, account_id)
+            if account is not None and not auth.is_admin and account.get(
+                "owner_user_id"
+            ) not in (None, auth.account_owner_id):
+                raise ApiError("FORBIDDEN", "这不是你的账号", 403)
         else:
-            rows = conn.execute(
-                "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
-                "AND auth_status='VALID' ORDER BY updated_at DESC LIMIT 1",
-                (PLATFORM_ID,),
-            ).fetchone()
+            if auth.is_admin:
+                rows = conn.execute(
+                    "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
+                    "AND auth_status='VALID' ORDER BY updated_at DESC LIMIT 1",
+                    (PLATFORM_ID,),
+                ).fetchone()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
+                    "AND auth_status='VALID' AND (owner_user_id=? OR owner_user_id IS NULL) "
+                    "ORDER BY CASE WHEN owner_user_id=? THEN 0 ELSE 1 END, "
+                    "updated_at DESC LIMIT 1",
+                    (PLATFORM_ID, auth.account_owner_id, auth.account_owner_id),
+                ).fetchone()
             account = dict(rows) if rows is not None else None
         if account is None or account["platform_id"] != PLATFORM_ID:
             raise ApiError("NO_ACCOUNT", "还没有芝麻账号，请先用手机号登录", 404)

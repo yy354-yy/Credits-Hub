@@ -252,6 +252,16 @@ def _is_device_code(row: dict) -> bool:
     return str(row.get("platform_id") or "") in provider_login.DEVICE_MODULES
 
 
+def session_owner(db: Database, session_id: str) -> int | None:
+    """Return the user id that started ``session_id`` (None for legacy rows)."""
+    with db.read() as conn:
+        row = _row(conn, session_id)
+    if row is None:
+        return None
+    value = row.get("owner_user_id")
+    return int(value) if value is not None else None
+
+
 def create(
     db: Database,
     *,
@@ -262,6 +272,7 @@ def create(
     cipher=None,
     method: str | None = None,
     payload: dict | None = None,
+    owner_user_id: int | None = None,
 ) -> dict:
     methods = manifest.login_methods(platform_id)
     chosen = method or (methods[0] if methods else None)
@@ -283,6 +294,7 @@ def create(
                 payload=payload,
                 bound_account_id=bound_account_id,
                 transport=transport,
+                owner_user_id=owner_user_id,
             )
         except provider_login.SessionError as exc:
             raise SessionError(exc.code, exc.message, exc.status) from exc
@@ -296,6 +308,8 @@ def create(
         with db.read() as conn:
             account = repo.get_account(conn, bound_account_id)
         if account is None or account["archived_at"] is not None:
+            raise SessionError("NOT_FOUND", "账号不存在", 404)
+        if owner_user_id is not None and account.get("owner_user_id") != int(owner_user_id):
             raise SessionError("NOT_FOUND", "账号不存在", 404)
         if account["platform_id"] != platform_id:
             raise SessionError("CONTRACT_NOT_VERIFIED", "账号所属站点不匹配", 409)
@@ -314,8 +328,8 @@ def create(
         conn.execute(
             "INSERT INTO auth_sessions(id, platform_id, region, method, state, upstream_state, "
             "auth_url, expires_at, poll_after_ms, account_id, bound_account_id, "
-            "safe_reason, created_at, updated_at) "
-            "VALUES (?, ?, ?, 'QR', 'PENDING', ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+            "safe_reason, created_at, updated_at, owner_user_id) "
+            "VALUES (?, ?, ?, 'QR', 'PENDING', ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
             (
                 session_id,
                 platform_id,
@@ -327,6 +341,7 @@ def create(
                 bound_account_id,
                 moment,
                 moment,
+                owner_user_id,
             ),
         )
         row = _row(conn, session_id)
@@ -399,12 +414,34 @@ def _finish(db: Database, session_id: str, state: str, *, reason: str | None = N
         )
 
 
-def _find_by_uid(db: Database, cipher, platform_id: str, uid: str) -> dict | None:
+def _find_by_uid(
+    db: Database,
+    cipher,
+    platform_id: str,
+    uid: str,
+    owner_user_id: int | None = None,
+) -> dict | None:
+    """Find an existing account for *this* owner only.
+
+    Normal users must never bind to (and overwrite) another user's private
+    account or an admin's shared account just because the upstream uid matches;
+    admins only reuse the shared pool (owner_user_id IS NULL). Otherwise a new
+    account owned by the requester is created.
+    """
     with db.read() as conn:
-        accounts, _ = repo.list_accounts(conn, limit=500, platform_id=platform_id)
-    for account in accounts:
-        if account["archived_at"] is not None:
-            continue
+        if owner_user_id is None:
+            rows = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
+                "AND owner_user_id IS NULL",
+                (platform_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
+                "AND owner_user_id=?",
+                (platform_id, int(owner_user_id)),
+            ).fetchall()
+    for account in (dict(row) for row in rows):
         with db.read() as conn:
             auth = credentials.load_cli_auth(conn, cipher, account)
         if auth is not None and auth.get("uid") == uid:
@@ -456,11 +493,19 @@ def _store_account_locked(
             account = repo.get_account(conn, row["bound_account_id"])
             if account is None:
                 return None
+            row_owner = row.get("owner_user_id")
+            if row_owner is not None and account.get("owner_user_id") != int(row_owner):
+                return None
             existing = credentials.load_cli_auth(conn, cipher, account)
             if existing is not None and existing.get("uid") != uid:
                 return None
         else:
-            account = _find_by_uid(db, cipher, row["platform_id"], uid)
+            owner_user_id = row.get("owner_user_id")
+            if owner_user_id is not None:
+                owner_user_id = int(owner_user_id)
+            account = _find_by_uid(
+                db, cipher, row["platform_id"], uid, owner_user_id=owner_user_id
+            )
             existing = None
             if account is not None:
                 existing = credentials.load_cli_auth(conn, cipher, account)
@@ -475,6 +520,7 @@ def _store_account_locked(
                     auth_status="VALID",
                     enabled=False,
                     eligibility="UNKNOWN",
+                    owner_user_id=owner_user_id,
                 )
                 # M17: a scan-created account holds an official real login
                 # state, so it defaults to live execution. Re-login of an

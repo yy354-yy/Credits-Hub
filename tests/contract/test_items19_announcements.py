@@ -323,10 +323,10 @@ def test_publish_event_also_uses_legacy_configured_channel(authed):
 
 def test_migration_010_upgrades_legacy_announcements_and_creates_channels(tmp_path):
     from app.db.connection import Database
-    from app.db.migrate import migrate, schema_version
+    from app.db.migrate import LATEST_VERSION, migrate, schema_version
 
     db = Database(tmp_path / "hub.sqlite")
-    assert migrate(db) == 11
+    assert migrate(db) == LATEST_VERSION
     with db.write() as conn:
         conn.execute("DROP TABLE announcements")
         conn.execute(
@@ -352,16 +352,22 @@ def test_migration_010_upgrades_legacy_announcements_and_creates_channels(tmp_pa
             "('ann-legacy','旧公告','旧正文','important',1,'PUBLISHED',100,200,10,20)"
         )
         conn.execute("DROP TABLE notification_channels")
-        # Roll the schema back to version 9 so both 010 and 011 run again.
+        # Roll the schema back to version 9 so 010, 011 and 012 run again.
         conn.execute("ALTER TABLE gateway_keys DROP COLUMN account_ids")
+        conn.execute("DROP INDEX IF EXISTS ix_auth_sessions_owner")
+        conn.execute("ALTER TABLE auth_sessions DROP COLUMN owner_user_id")
         conn.execute("DELETE FROM schema_version WHERE version>=10")
     assert schema_version(db=db) == 9
-    assert migrate(db) == 11
+    assert migrate(db) == LATEST_VERSION
     with db.read() as conn:
         key_columns = {
             r[1] for r in conn.execute("PRAGMA table_info(gateway_keys)").fetchall()
         }
         assert "account_ids" in key_columns
+        auth_columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(auth_sessions)").fetchall()
+        }
+        assert "owner_user_id" in auth_columns
         row = repo.get_announcement(conn, "ann-legacy")
         assert row["title"] == "旧公告"
         assert row["body"] == "旧正文"

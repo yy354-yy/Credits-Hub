@@ -1,4 +1,4 @@
-"""Item 18: platform forwardable category + migration/sync compatibility."""
+﻿"""Item 18: platform forwardable category + migration/sync compatibility."""
 from __future__ import annotations
 
 from app.adapters import manifest
@@ -64,7 +64,7 @@ def test_forwardable_category_filter_and_platform_out(authed):
 
 def test_migration_009_seeds_and_repairs_forwardable(authed):
     db = authed.app.state.db
-    assert LATEST_VERSION == 11
+    assert LATEST_VERSION == 12
     with db.read() as conn:
         rows = {
             row["id"]: row["forwardable"]
@@ -99,3 +99,4 @@ def test_migration_009_seeds_and_repairs_forwardable(authed):
     assert rows["trae_cn"] == 1
     assert rows["workbuddy_intl"] == 1
     assert rows["zhima_cn"] == 0
+

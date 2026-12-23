@@ -387,6 +387,9 @@ def login_account(
             cipher=cipher,
             method=body.method if body else None,
             payload=body.payload if body else None,
+            owner_user_id=(
+                None if _auth.is_admin else int(_auth.user_id or 0) or None
+            ),
         )
     except login_sessions.SessionError as exc:
         raise ApiError(exc.code, exc.message, exc.status) from exc
