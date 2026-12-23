@@ -377,15 +377,31 @@ def _resolve(request: Request, key: dict[str, Any], model: str):
 
     2026-12-18：返回整个可用账号池（按用量轮转排序），调用方按顺序试，
     某个账号 401/403/429/5xx 就换下一个 —— 多个 workbuddy 账号才真的算「池」。
+    2026-12-24：Key 指定了 account_ids 时，账号池只取选中账号与通道可用账号
+    的交集；裸模型名也会优先选到有选中账号的通道。
     """
     db = get_db(request)
-    channel, plain = lanes.route(model, key)
+    selected_ids = users_service.parse_account_ids(key.get("account_ids"))
+    candidate_channels: list[str] | None = None
+    if selected_ids:
+        placeholders = ",".join("?" for _ in selected_ids)
+        with db.read() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT platform_id FROM accounts WHERE id IN ({placeholders})",
+                selected_ids,
+            ).fetchall()
+        platforms = {str(row["platform_id"]) for row in rows}
+        candidate_channels = [
+            channel for channel, platform_id in lanes.LANE_PLATFORM.items()
+            if platform_id in platforms
+        ]
+    channel, plain = lanes.route(model, key, candidate_channels=candidate_channels)
     if not channel:
         raise ApiError("BAD_REQUEST", f"无法从 model「{model}」判断通道；请写成 wb/auto、mm/MiniMax-M3.1-Flash", 400)
     allowed = [c.strip() for c in str(key.get("channels") or "").split(",") if c.strip()]
     if allowed and channel not in allowed:
         raise ApiError("FORBIDDEN", f"该 Key 不能使用通道 {channel}", 403)
-    accounts = lanes.pool_accounts(db, int(key["user_id"]), channel)
+    accounts = lanes.pool_accounts(db, int(key["user_id"]), channel, key=key)
     if not accounts:
         raise ApiError(
             "NO_ACCOUNT",
@@ -571,7 +587,7 @@ def list_models(request: Request):
     if err:
         return err
     db = get_db(request)
-    available = lanes.lane_available(db, int(key["user_id"]))
+    available = lanes.lane_available(db, int(key["user_id"]), key=key)
     return {"object": "list", "data": lanes.models_for(key, available)}
 
 

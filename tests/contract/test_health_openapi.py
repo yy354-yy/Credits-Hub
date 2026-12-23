@@ -57,6 +57,7 @@ EXPECTED_PATHS = {
     "/api/v1/gateway/keys/{key_id}",
     "/api/v1/gateway/keys/{key_id}/secret",
     "/api/v1/gateway/keys/{key_id}/rotate",
+    "/api/v1/gateway/key-accounts",
     "/api/v1/gateway/usage",
     "/api/v1/gateway/zm-stats",
     "/api/v1/gateway/stats",

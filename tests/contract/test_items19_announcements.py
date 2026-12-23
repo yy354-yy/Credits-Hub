@@ -326,7 +326,7 @@ def test_migration_010_upgrades_legacy_announcements_and_creates_channels(tmp_pa
     from app.db.migrate import migrate, schema_version
 
     db = Database(tmp_path / "hub.sqlite")
-    assert migrate(db) == 10
+    assert migrate(db) == 11
     with db.write() as conn:
         conn.execute("DROP TABLE announcements")
         conn.execute(
@@ -352,10 +352,16 @@ def test_migration_010_upgrades_legacy_announcements_and_creates_channels(tmp_pa
             "('ann-legacy','旧公告','旧正文','important',1,'PUBLISHED',100,200,10,20)"
         )
         conn.execute("DROP TABLE notification_channels")
-        conn.execute("DELETE FROM schema_version WHERE version=10")
+        # Roll the schema back to version 9 so both 010 and 011 run again.
+        conn.execute("ALTER TABLE gateway_keys DROP COLUMN account_ids")
+        conn.execute("DELETE FROM schema_version WHERE version>=10")
     assert schema_version(db=db) == 9
-    assert migrate(db) == 10
+    assert migrate(db) == 11
     with db.read() as conn:
+        key_columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(gateway_keys)").fetchall()
+        }
+        assert "account_ids" in key_columns
         row = repo.get_announcement(conn, "ann-legacy")
         assert row["title"] == "旧公告"
         assert row["body"] == "旧正文"
