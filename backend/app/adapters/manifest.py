@@ -299,14 +299,11 @@ REAL_PLATFORM_IDS = tuple(
 
 
 # Providers whose upstream channel is exposed by the Hub API gateway (proxyable).
-# workbuddy_cn is deliberately excluded: the owner asked channel status to hide
-# the domestic WorkBuddy lane that must not be resold through the gateway. The
-# lane implementation itself stays in services/gateway.py for existing key
-# routing, but it is not advertised by the channel-status surface.
-# workbuddy_intl is exposed per owner request (2026-12-23): it appears in the
-# channel-status list, gateway key channel choices and the forwardable category.
+# Both WorkBuddy lanes (workbuddy_cn and workbuddy_intl) are exposed per owner
+# request (2026-12-23): they appear in the channel-status list, gateway key
+# channel choices and the forwardable category.
 PROXYABLE_PLATFORM_IDS = frozenset(
-    {"minimax_cn", "trae_cn", "zhima_cn", "workbuddy_intl"}
+    {"minimax_cn", "trae_cn", "zhima_cn", "workbuddy_cn", "workbuddy_intl"}
 )
 
 # "可转发" category: providers that can check in AND whose channel the API

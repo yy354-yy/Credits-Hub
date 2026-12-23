@@ -27,10 +27,10 @@ def test_channel_status_contract_hides_non_proxyable_and_accounts(authed):
         body = _status(authed, path)
         assert set(body) == {"channels"}
         items = {item["channel"]: item for item in body["channels"]}
-        assert "workbuddy" not in items
-        assert "workbuddy_intl" not in items
+        # Both WorkBuddy lanes are proxyable per owner request (2026-12-23).
+        assert "workbuddy" in items
         # Only proxyable lanes with a valid account are advertised.
-        assert set(items) == {"minimax", "traecode", "traework"}
+        assert set(items) == {"minimax", "traecode", "traework", "workbuddy"}
         for item in items.values():
             assert set(item) == {
                 "channel",
@@ -42,7 +42,7 @@ def test_channel_status_contract_hides_non_proxyable_and_accounts(authed):
                 "models_error",
             }
             assert item["available"] is True
-            assert item["platform_id"] in {"minimax_cn", "trae_cn"}
+            assert item["platform_id"] in {"minimax_cn", "trae_cn", "workbuddy_cn"}
             assert item["models"] == lanes.LANE_MODELS[item["channel"]]
             assert item["models_status"] == "static"
             assert item["models_error"] is None
@@ -58,11 +58,11 @@ def test_channel_status_only_available_and_filters_disabled_or_invalid(authed):
         conn.execute("UPDATE accounts SET auth_status='EXPIRED' WHERE platform_id='minimax_cn'")
     channels = {c["channel"] for c in _status(authed)["channels"]}
     assert "minimax" not in channels
-    assert {"traecode", "traework"} <= channels
+    assert {"traecode", "traework", "workbuddy"} <= channels
 
     with db.write() as conn:
         conn.execute("UPDATE accounts SET enabled=0 WHERE platform_id='trae_cn'")
-    assert _status(authed)["channels"] == []
+    assert {c["channel"] for c in _status(authed)["channels"]} == {"workbuddy"}
 
 
 def test_zhima_model_fetch_cache_static_fallback_and_live_guard(authed, monkeypatch):

@@ -75,7 +75,9 @@ def test_visible_account_counts(authed):
             }
             for item in channels.values()
         )
-        assert "workbuddy" not in channels
+        # The shared seeded WorkBuddy CN account is proxyable and visible.
+        assert "workbuddy" in channels
+        assert channels["workbuddy"]["models"]
         assert ("minimax" in channels) == (own is not None)
         if own is not None:
             assert channels["minimax"]["models"]
@@ -87,7 +89,7 @@ def test_visible_account_counts(authed):
                 assert authed.get("/api/v1/balances", params={"account_id": row["id"]}).status_code == 404
 
 
-def test_intl_gateway_status_exposed_to_owner_and_cn_stays_hidden(authed):
+def test_intl_gateway_status_exposed_to_owner_only(authed):
     from app.services import gateway
     db = authed.app.state.db
     password = "test-password-123"
@@ -103,11 +105,8 @@ def test_intl_gateway_status_exposed_to_owner_and_cn_stays_hidden(authed):
     assert len(intl_rows) == 1
     assert intl_rows[0]["platform_id"] == "workbuddy_intl"
     assert intl_rows[0]["models"] == gateway.LANE_MODELS["workbuddy_intl"]
-    # The domestic WorkBuddy lane stays hidden per item 16.
-    assert all(r["platform_id"] != "workbuddy_cn" for r in rows)
     # Another user cannot see the owner's private intl account.
     login(authed, "other-owner", password)
     other_rows = authed.get("/api/v1/gateway/channels").json()["channels"]
     assert all(r["channel"] != "workbuddy_intl" for r in other_rows)
-    assert all(r["platform_id"] != "workbuddy_cn" for r in other_rows)
     assert "workbuddy_intl" in gateway.LANE_PLATFORM

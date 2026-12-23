@@ -5,10 +5,10 @@ The owner wants the channel-status surface to answer only two questions:
 each one offer?". Account details (pool roster, per-account call counts, etc.)
 are intentionally no longer returned.
 
-Proxyability comes from ``manifest.PROXYABLE_PLATFORM_IDS``. ``workbuddy_cn``
-is not proxyable by owner instruction, so it never appears here; ``workbuddy_intl``
-is exposed by owner request. A newly added provider enters the list automatically
-once it is marked proxyable in the manifest and has at least one usable account.
+Proxyability comes from ``manifest.PROXYABLE_PLATFORM_IDS``. Both WorkBuddy
+lanes (``workbuddy_cn`` and ``workbuddy_intl``) are proxyable per owner request
+(2026-12-23). A newly added provider enters the list automatically once it is
+marked proxyable in the manifest and has at least one usable account.
 
 Model discovery
 ---------------
