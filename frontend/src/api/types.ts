@@ -523,6 +523,11 @@ export interface GatewayKey {
   prefix: string
   /** 逗号分隔的通道白名单；空串表示全部通道 */
   channels: string
+  /**
+   * 允许消费的账号 id 列表；空数组表示全部账号（默认）。
+   * 旧版后端可能不返回该字段，前端按空数组处理。
+   */
+  account_ids?: string[]
   rpm_limit: number
   daily_limit: number
   enabled: number
@@ -542,6 +547,18 @@ export interface GatewayKeyCreated {
 export interface GatewayKeySecret {
   key: string
   prefix: string
+}
+
+/** GET /gateway/key-accounts 返回的可选消费账号。 */
+export interface GatewayKeyAccount {
+  id: string
+  label: string
+  platform_id: string
+  channel: string
+  owner_user_id?: number | null
+  shared?: boolean
+  enabled?: boolean | number
+  auth_status?: string | null
 }
 
 /** 通道池里的一个账号：calls/tokens 由网关流水累计，last_used 是时间戳（秒）。 */
