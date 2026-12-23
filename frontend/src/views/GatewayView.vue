@@ -15,26 +15,38 @@ import UiBadge from '@/components/ui/UiBadge.vue'
 import UiTable from '@/components/ui/UiTable.vue'
 import UiDropdown from '@/components/ui/UiDropdown.vue'
 import UiInput from '@/components/ui/UiInput.vue'
+import KeyAccountPicker from '@/components/gateway/KeyAccountPicker.vue'
 import { useSessionStore } from '@/stores/session'
 import { useUiStore } from '@/stores/ui'
 import {
   createGatewayKey,
   deleteGatewayKey,
   getGatewayChannels,
+  getGatewayKeyAccounts,
   getGatewayKeySecret,
   getGatewayKeys,
   rotateGatewayKey,
   setGatewayKeyEnabled,
+  updateGatewayKey,
 } from '@/api/endpoints'
-import type { GatewayChannel, GatewayKey } from '@/api/types'
+import type { GatewayChannel, GatewayKey, GatewayKeyAccount } from '@/api/types'
 import { describeError } from '@/utils/status'
 import { formatTimestampRelative } from '@/utils/format'
 import {
   channelModelsFallback,
   channelModelsSourceLabel,
   channelModelsState,
+  GATEWAY_CHANNEL_NAMES as channelNames,
+  gatewayChannelLabel,
   visibleGatewayChannels,
 } from '@/utils/gatewayChannels'
+import {
+  dedupeIds,
+  invalidSelectedAccountIds,
+  keyAccountIds,
+  parseGatewayKeyChannels,
+  resolveKeyAccounts,
+} from '@/utils/gatewayKeyAccounts'
 
 const session = useSessionStore()
 const ui = useUiStore()
@@ -58,16 +70,30 @@ const rotatingId = ref<number | null>(null)
 const search = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 
-const createOpen = ref(false)
-const creating = ref(false)
-const createError = ref<string | null>(null)
+/** 新建与编辑共用同一个表单；editingKey 为空表示新建。 */
+const keyFormOpen = ref(false)
+const editingKey = ref<GatewayKey | null>(null)
+const submitting = ref(false)
+const formError = ref<string | null>(null)
 const form = reactive({
   name: '',
   allChannels: false,
   channels: [] as string[],
+  account_ids: [] as string[],
   rpm_limit: '' as number | '',
   daily_limit: '' as number | '',
 })
+
+/** 弹窗内当前所选渠道下可选账号（每次打开/切换渠道重新拉取）。 */
+const modalAccounts = ref<GatewayKeyAccount[]>([])
+const modalAccountsLoading = ref(false)
+const modalAccountsError = ref<string | null>(null)
+let modalAccountsSeq = 0
+
+/** 列表展示账号 label 用的目录：合并已经拉取到的账号，未查到按失效提示。 */
+const accountDirectory = ref<Record<string, GatewayKeyAccount>>({})
+const directoryReady = ref(false)
+let directorySeq = 0
 
 const issuedKey = ref<string | null>(null)
 
@@ -101,6 +127,7 @@ const columns = computed(() => {
     { key: 'prefix', label: 'Key' },
     ...(scope.value === 'all' ? [{ key: 'owner', label: '归属' }] : []),
     { key: 'channels', label: '通道' },
+    { key: 'accounts', label: '允许账号' },
     { key: 'limits', label: '限速 / 每日' },
     { key: 'used', label: '最近使用' },
     { key: 'status', label: '状态' },
@@ -116,7 +143,6 @@ const quickLinks = [
 ]
 
 const expandedChannels = ref<string[]>([])
-const channelNames: Record<string,string> = { workbuddy: 'WorkBuddy 国内版', workbuddy_intl: 'WorkBuddy 国际版', minimax: 'MiniMax', zhima: '芝麻', traecode: 'TRAE 代码版', traework: 'TRAE 工作版' }
 function toggleModels(id: string) {
   expandedChannels.value = expandedChannels.value.includes(id)
     ? expandedChannels.value.filter(value => value !== id)
@@ -124,10 +150,64 @@ function toggleModels(id: string) {
 }
 
 function keyChannels(key: GatewayKey): string[] {
-  return key.channels
-    .split(',')
-    .map((c) => c.trim())
-    .filter(Boolean)
+  return parseGatewayKeyChannels(key.channels)
+}
+
+/** 表单里可勾选的通道：可用通道 + 当前 Key 已选但暂时不可用的通道（编辑时保留）。 */
+const formChannelChoices = computed(() => {
+  const choices = visibleChannels.value.map((channel) => ({
+    channel: channel.channel,
+    label: channelNames[channel.channel] ?? channel.title,
+    available: true,
+  }))
+  for (const channel of form.channels) {
+    if (!choices.some((choice) => choice.channel === channel)) {
+      choices.push({
+        channel,
+        label: `${gatewayChannelLabel(channel)}（当前不可用）`,
+        available: false,
+      })
+    }
+  }
+  return choices
+})
+
+/** 表单当前选中的渠道：勾了「全部通道」时等于全部可选通道。 */
+const formSelectedChannels = computed(() =>
+  form.allChannels ? formChannelChoices.value.map((choice) => choice.channel) : [...form.channels],
+)
+
+const invalidAccountIds = computed(() => {
+  if (!keyFormOpen.value || modalAccountsLoading.value || modalAccountsError.value) return []
+  return invalidSelectedAccountIds(form.account_ids, modalAccounts.value)
+})
+
+function mergeAccountDirectory(accounts: GatewayKeyAccount[]) {
+  if (!accounts.length) return
+  const next = { ...accountDirectory.value }
+  for (const account of accounts) {
+    if (account?.id) next[account.id] = account
+  }
+  accountDirectory.value = next
+}
+
+/** 列表里 Key 选的账号需要 label；按所有已知渠道一次拉回可选账号目录。 */
+async function refreshAccountDirectory() {
+  if (!keys.value.some((key) => keyAccountIds(key).length > 0)) return
+  const channelSet = new Set<string>()
+  for (const channel of channels.value) channelSet.add(channel.channel)
+  for (const key of keys.value) for (const channel of keyChannels(key)) channelSet.add(channel)
+  const list = [...channelSet].filter(Boolean)
+  if (!list.length) return
+  const seq = ++directorySeq
+  try {
+    const res = await getGatewayKeyAccounts(list)
+    if (seq !== directorySeq) return
+    mergeAccountDirectory(res.accounts)
+    directoryReady.value = true
+  } catch {
+    // 账号目录只用于展示 label，失败不阻塞 Key 列表；未查到的 id 以「账号 id」兜底。
+  }
 }
 
 async function load() {
@@ -141,6 +221,7 @@ async function load() {
     ])
     keys.value = keyRes.keys
     channels.value = channelRes.channels
+    void refreshAccountDirectory()
   } catch (err) {
     error.value = describeError(err)
   } finally {
@@ -148,50 +229,132 @@ async function load() {
   }
 }
 
-function openCreate() {
+async function reloadModalAccounts() {
+  const list = formSelectedChannels.value.slice()
+  const seq = ++modalAccountsSeq
+  modalAccountsError.value = null
+  if (!list.length) {
+    modalAccounts.value = []
+    modalAccountsLoading.value = false
+    return
+  }
+  modalAccountsLoading.value = true
+  modalAccounts.value = []
+  try {
+    const res = await getGatewayKeyAccounts(list)
+    if (seq !== modalAccountsSeq) return
+    modalAccounts.value = res.accounts
+    mergeAccountDirectory(res.accounts)
+  } catch (err) {
+    if (seq !== modalAccountsSeq) return
+    modalAccounts.value = []
+    modalAccountsError.value = describeError(err)
+  } finally {
+    if (seq === modalAccountsSeq) modalAccountsLoading.value = false
+  }
+}
+
+function resetForm() {
   form.name = ''
   form.channels = []
   form.allChannels = false
+  form.account_ids = []
   form.rpm_limit = ''
   form.daily_limit = ''
-  createError.value = null
-  createOpen.value = true
+  formError.value = null
+  modalAccounts.value = []
+  modalAccountsError.value = null
+  modalAccountsLoading.value = false
+}
+
+function openCreate() {
+  editingKey.value = null
+  resetForm()
+  keyFormOpen.value = true
+}
+
+function openEdit(key: GatewayKey) {
+  editingKey.value = key
+  const channels = keyChannels(key)
+  form.name = key.name
+  form.allChannels = channels.length === 0
+  form.channels = [...channels]
+  form.account_ids = keyAccountIds(key)
+  form.rpm_limit = key.rpm_limit || ''
+  form.daily_limit = key.daily_limit || ''
+  formError.value = null
+  modalAccounts.value = []
+  modalAccountsError.value = null
+  keyFormOpen.value = true
+}
+
+function closeKeyForm() {
+  if (submitting.value) return
+  keyFormOpen.value = false
 }
 
 function toggleChannel(channel: string) {
+  if (form.allChannels) return
   const index = form.channels.indexOf(channel)
   if (index >= 0) form.channels.splice(index, 1)
   else form.channels.push(channel)
 }
 
-async function submitCreate() {
-  if (creating.value) return
-  createError.value = null
+async function submitKeyForm() {
+  if (submitting.value) return
+  formError.value = null
   if (!form.name.trim()) {
-    createError.value = '请给密钥起个名字'
+    formError.value = '请给密钥起个名字'
     return
   }
   if (!form.allChannels && !form.channels.length) {
-    createError.value = '请选择可用通道'
+    formError.value = '请选择可用通道'
     return
   }
-  creating.value = true
+  if (modalAccountsLoading.value) {
+    formError.value = '可选账号还在加载，请稍候再保存'
+    return
+  }
+  if (invalidAccountIds.value.length > 0) {
+    formError.value = `有 ${invalidAccountIds.value.length} 个已选账号已失效或不在所选渠道下，请先移除后再保存`
+    return
+  }
+  submitting.value = true
   try {
-    const created = await createGatewayKey({
+    const payload = {
       name: form.name.trim(),
-      channels: form.allChannels ? [] : form.channels,
+      channels: form.allChannels ? [] : [...form.channels],
+      account_ids: dedupeIds(form.account_ids),
       rpm_limit: Number(form.rpm_limit) || 0,
       daily_limit: Number(form.daily_limit) || 0,
-    })
-    issuedKey.value = created.key
-    createOpen.value = false
-    ui.notify('success', '密钥已生成，之后也能在列表里点「复制」取回')
-    await load()
+    }
+    if (editingKey.value) {
+      await updateGatewayKey(editingKey.value.id, payload)
+      keyFormOpen.value = false
+      ui.notify('success', '密钥已更新')
+      await load()
+    } else {
+      const created = await createGatewayKey(payload)
+      issuedKey.value = created.key
+      keyFormOpen.value = false
+      ui.notify('success', '密钥已生成，之后也能在列表里点「复制」取回')
+      await load()
+    }
   } catch (err) {
-    createError.value = describeError(err)
+    formError.value = describeError(err)
   } finally {
-    creating.value = false
+    submitting.value = false
   }
+}
+
+/** 列表展示：解析 Key 选中的账号 label；空 = 全部账号。 */
+function keyAccountInfo(key: GatewayKey) {
+  return resolveKeyAccounts(keyAccountIds(key), accountDirectory.value)
+}
+
+function keyAccountLabel(entry: { id: string; label: string | null; missing?: boolean }): string {
+  if (entry.label) return entry.label
+  return directoryReady.value ? `已失效(${entry.id})` : `账号 ${entry.id}`
 }
 
 async function toggleEnabled(key: GatewayKey) {
@@ -262,12 +425,22 @@ function dismissIssued() {
 }
 
 watch(scope, () => {
+  directoryReady.value = false
   void load()
 })
 
 watch(
   () => ui.refreshTick,
   () => void load(),
+)
+
+watch(
+  () => (keyFormOpen.value ? formSelectedChannels.value.join(',') : null),
+  () => {
+    if (!keyFormOpen.value) return
+    void reloadModalAccounts()
+  },
+  { immediate: true },
 )
 
 onMounted(async () => {
@@ -427,6 +600,22 @@ onMounted(async () => {
               </template>
               <span v-else class="small muted">全部通道</span>
             </td>
+            <td>
+              <template v-if="keyAccountInfo(key).all">
+                <span class="small muted">全部账号</span>
+              </template>
+              <template v-else>
+                <span
+                  v-for="entry in keyAccountInfo(key).entries"
+                  :key="entry.id"
+                  class="tag mono account-chip"
+                  :class="{ 'account-chip--missing': entry.missing }"
+                  :title="entry.missing ? `账号 ${entry.id} 已失效或不可见` : `${entry.label}（${entry.id}）`"
+                >
+                  {{ keyAccountLabel(entry) }}
+                </span>
+              </template>
+            </td>
             <td class="small tnum">
               {{ key.rpm_limit ? `${key.rpm_limit}/分` : '不限' }} ·
               {{ key.daily_limit ? `${key.daily_limit}/天` : '不限' }}
@@ -441,6 +630,14 @@ onMounted(async () => {
             </td>
             <td class="is-right">
               <UiDropdown compact label="密钥操作">
+                <button
+                  role="menuitem"
+                  type="button"
+                  @click="openEdit(key)"
+                >
+                  <AppIcon name="edit" :size="14" />
+                  编辑密钥
+                </button>
                 <button
                   role="menuitem"
                   type="button"
@@ -481,8 +678,13 @@ onMounted(async () => {
       </UiCard>
     </template>
 
-    <!-- 新建密钥 -->
-    <AppModal :open="createOpen" title="新建网关密钥" width="520px" @close="createOpen = false">
+    <!-- 新建 / 编辑密钥 -->
+    <AppModal
+      :open="keyFormOpen"
+      :title="editingKey ? '编辑网关密钥' : '新建网关密钥'"
+      width="580px"
+      @close="closeKeyForm"
+    >
       <div class="field">
         <label class="field-label" for="key-name">名称</label>
         <input id="key-name" v-model="form.name" class="input" type="text" maxlength="60" autocomplete="off" />
@@ -496,20 +698,29 @@ onMounted(async () => {
             <input type="checkbox" v-model="form.allChannels" @change="form.channels = []" />
             <span>全部通道（含以后新增的通道）</span>
           </label>
-          <label v-for="channel in visibleChannels" :key="channel.channel" class="channel-pick">
+          <label v-for="choice in formChannelChoices" :key="choice.channel" class="channel-pick">
             <input
               type="checkbox"
-              :checked="form.channels.includes(channel.channel)"
+              :checked="form.channels.includes(choice.channel)"
               :disabled="form.allChannels"
-              @change="toggleChannel(channel.channel)"
+              @change="toggleChannel(choice.channel)"
             />
             <span>
-              <span>{{ channelNames[channel.channel] ?? channel.title }}</span>
+              <span>{{ choice.label }}</span>
             </span>
           </label>
         </div>
         <span class="field-hint">请选择至少一个通道。</span>
       </div>
+
+      <KeyAccountPicker
+        v-model:selected-ids="form.account_ids"
+        :accounts="modalAccounts"
+        :channels="formSelectedChannels"
+        :loading="modalAccountsLoading"
+        :error="modalAccountsError"
+        @retry="reloadModalAccounts"
+      />
 
       <div class="field-row key-limits">
         <div class="field">
@@ -524,16 +735,17 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div v-if="createError" class="alert alert--danger" role="alert">
+      <div v-if="formError" class="alert alert--danger" role="alert">
         <AppIcon name="alert-circle" :size="16" />
-        <div class="alert__body">{{ createError }}</div>
+        <div class="alert__body">{{ formError }}</div>
       </div>
 
       <template #footer>
-        <button class="btn" type="button" :disabled="creating" @click="createOpen = false">取消</button>
-        <button class="btn btn--primary" type="button" :disabled="creating" @click="submitCreate">
-          <AppIcon :name="creating ? 'spinner' : 'key'" :size="15" :class="{ spin: creating }" />
-          {{ creating ? '生成中…' : '生成密钥' }}
+        <button class="btn" type="button" :disabled="submitting" @click="closeKeyForm">取消</button>
+        <button class="btn btn--primary" type="button" :disabled="submitting" @click="submitKeyForm">
+          <AppIcon :name="submitting ? 'spinner' : 'key'" :size="15" :class="{ spin: submitting }" />
+          <template v-if="submitting">{{ editingKey ? '保存中…' : '生成中…' }}</template>
+          <template v-else>{{ editingKey ? '保存修改' : '生成密钥' }}</template>
         </button>
       </template>
     </AppModal>
@@ -778,6 +990,15 @@ onMounted(async () => {
 
 .key-flag {
   margin-left: 6px;
+}
+
+.account-chip {
+  margin: 2px 4px 2px 0;
+}
+
+.account-chip--missing {
+  opacity: 0.65;
+  border-style: dashed;
 }
 
 .channel-picks {

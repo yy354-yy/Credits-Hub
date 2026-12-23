@@ -1,5 +1,19 @@
 import type { GatewayChannel } from '@/api/types'
 
+/** 网关通道展示名；与后端 channel / Key.channels 的取值保持一致。 */
+export const GATEWAY_CHANNEL_NAMES: Record<string, string> = {
+  workbuddy: 'WorkBuddy 国内版',
+  workbuddy_intl: 'WorkBuddy 国际版',
+  minimax: 'MiniMax',
+  zhima: '芝麻',
+  traecode: 'TRAE 代码版',
+  traework: 'TRAE 工作版',
+}
+
+export function gatewayChannelLabel(channel: string, fallback?: string | null): string {
+  return GATEWAY_CHANNEL_NAMES[channel] ?? fallback ?? channel
+}
+
 /**
  * 通道状态页只展示可用通道。
  * 最终契约：GET /gateway/channels 后端已过滤为「可代理且可用」，前端展示全部返回项；

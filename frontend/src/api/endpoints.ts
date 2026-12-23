@@ -19,6 +19,7 @@ import type {
   CheckinResponse,
   GatewayChannel,
   GatewayKey,
+  GatewayKeyAccount,
   GatewayKeyCreated,
   GatewayKeySecret,
   GatewayStats,
@@ -286,12 +287,31 @@ function userScope(userId?: number | null): string {
 export const getGatewayKeys = (userId?: number | null, signal?: AbortSignal) =>
   request<{ keys: GatewayKey[] }>(`/gateway/keys${userScope(userId)}`, { signal })
 
-export const createGatewayKey = (body: {
+export interface GatewayKeyConfigBody {
   name: string
   channels: string[]
+  /** 空数组 = 全部账号；非空 = 只允许消费这些账号。 */
+  account_ids: string[]
   rpm_limit?: number
   daily_limit?: number
-}) => request<GatewayKeyCreated>('/gateway/keys', { method: 'POST', body })
+}
+
+export const createGatewayKey = (body: GatewayKeyConfigBody) =>
+  request<GatewayKeyCreated>('/gateway/keys', { method: 'POST', body })
+
+/** 编辑 Key 的名称/通道/账号池/限速。 */
+export const updateGatewayKey = (id: number, body: Partial<GatewayKeyConfigBody>) =>
+  request<{ ok: boolean }>(`/gateway/keys/${id}`, { method: 'PATCH', body })
+
+/**
+ * 当前用户可选（自己 + 共享；管理员为全部）且属于所选渠道的消费账号。
+ * 渠道按逗号分隔：?channels=minimax,traecode...
+ */
+export const getGatewayKeyAccounts = (channels: string[], signal?: AbortSignal) => {
+  const list = channels.map((channel) => channel.trim()).filter(Boolean)
+  const query = list.length ? `?channels=${list.map((channel) => encodeURIComponent(channel)).join(',')}` : ''
+  return request<{ accounts: GatewayKeyAccount[] }>(`/gateway/key-accounts${query}`, { signal })
+}
 
 export const setGatewayKeyEnabled = (id: number, enabled: boolean) =>
   request<{ ok: boolean }>(`/gateway/keys/${id}?enabled=${enabled ? 'true' : 'false'}`, {

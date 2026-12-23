@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createAnnouncement,
   createAuthSession,
+  createGatewayKey,
   createNotificationChannel,
   deleteAnnouncement,
   deleteNotificationChannel,
   getAccounts,
   getActiveAnnouncements,
   getAnnouncements,
+  getGatewayKeyAccounts,
   getNotificationChannels,
   offlineAnnouncement,
   postBalance,
@@ -15,6 +17,7 @@ import {
   publishAnnouncement,
   testNotificationChannel,
   updateAnnouncement,
+  updateGatewayKey,
   updateNotificationChannel,
 } from '@/api/endpoints'
 import { setCsrfToken, setFetchImpl } from '@/api/client'
@@ -130,6 +133,51 @@ describe('真实任务请求', () => {
       '/api/v1/notifications/channels/7',
     ])
     expect(calls.map(([, init]) => init.method)).toEqual(['GET', 'POST', 'PUT', 'POST', 'DELETE'])
+  })
+
+  it('网关 Key 创建/编辑提交 account_ids，可选账号按渠道过滤', async () => {
+    await createGatewayKey({
+      name: 'Claude Code',
+      channels: ['minimax', 'traecode'],
+      account_ids: ['acct-1', 'acct-2'],
+      rpm_limit: 10,
+      daily_limit: 100,
+    })
+    const [createUrl, createInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(createUrl).toBe('/api/v1/gateway/keys')
+    expect(createInit.method).toBe('POST')
+    expect(createInit.body).toBe(
+      '{"name":"Claude Code","channels":["minimax","traecode"],"account_ids":["acct-1","acct-2"],"rpm_limit":10,"daily_limit":100}',
+    )
+
+    await updateGatewayKey(7, {
+      name: 'Cursor',
+      channels: ['zhima'],
+      account_ids: [],
+      rpm_limit: 0,
+      daily_limit: 0,
+    })
+    const [updateUrl, updateInit] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(updateUrl).toBe('/api/v1/gateway/keys/7')
+    expect(updateInit.method).toBe('PATCH')
+    expect(updateInit.body).toBe(
+      '{"name":"Cursor","channels":["zhima"],"account_ids":[],"rpm_limit":0,"daily_limit":0}',
+    )
+
+    fetchMock.mockImplementationOnce(async () =>
+      jsonResponse({
+        accounts: [{ id: 'acct-1', label: '主账号', platform_id: 'minimax_cn', channel: 'minimax' }],
+      }),
+    )
+    const res = await getGatewayKeyAccounts(['minimax', 'traecode'])
+    const [accountsUrl] = fetchMock.mock.calls[2] as [string, RequestInit]
+    expect(accountsUrl).toBe('/api/v1/gateway/key-accounts?channels=minimax,traecode')
+    expect(res.accounts).toHaveLength(1)
+
+    fetchMock.mockImplementationOnce(async () => jsonResponse({ accounts: [] }))
+    await getGatewayKeyAccounts([])
+    const [emptyUrl] = fetchMock.mock.calls[3] as [string, RequestInit]
+    expect(emptyUrl).toBe('/api/v1/gateway/key-accounts')
   })
 
   it('已有账号重登录带 account_id，新建账号不带', async () => {
