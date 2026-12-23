@@ -87,7 +87,7 @@ def test_visible_account_counts(authed):
                 assert authed.get("/api/v1/balances", params={"account_id": row["id"]}).status_code == 404
 
 
-def test_intl_gateway_status_stays_hidden_despite_routing(authed):
+def test_intl_gateway_status_exposed_to_owner_and_cn_stays_hidden(authed):
     from app.services import gateway
     db = authed.app.state.db
     password = "test-password-123"
@@ -97,11 +97,17 @@ def test_intl_gateway_status_stays_hidden_despite_routing(authed):
         repo.create_account(conn, account_id="intl-status", platform_id="workbuddy_intl",
                             label="test-intl", auth_status="VALID", enabled=True, eligibility="UNKNOWN")
         conn.execute("UPDATE accounts SET owner_user_id=? WHERE id='intl-status'", (owner,))
-    for name in ("international-owner", "other-owner"):
-        login(authed, name, password)
-        rows = authed.get("/api/v1/gateway/channels").json()["channels"]
-        # The international lane is routable in the gateway but remains hidden
-        # from channel status (WorkBuddy family is not proxyable per item 16).
-        assert all(r["channel"] != "workbuddy_intl" for r in rows)
-        assert all(r["platform_id"] not in {"workbuddy_intl", "workbuddy_cn"} for r in rows)
+    login(authed, "international-owner", password)
+    rows = authed.get("/api/v1/gateway/channels").json()["channels"]
+    intl_rows = [r for r in rows if r["channel"] == "workbuddy_intl"]
+    assert len(intl_rows) == 1
+    assert intl_rows[0]["platform_id"] == "workbuddy_intl"
+    assert intl_rows[0]["models"] == gateway.LANE_MODELS["workbuddy_intl"]
+    # The domestic WorkBuddy lane stays hidden per item 16.
+    assert all(r["platform_id"] != "workbuddy_cn" for r in rows)
+    # Another user cannot see the owner's private intl account.
+    login(authed, "other-owner", password)
+    other_rows = authed.get("/api/v1/gateway/channels").json()["channels"]
+    assert all(r["channel"] != "workbuddy_intl" for r in other_rows)
+    assert all(r["platform_id"] != "workbuddy_cn" for r in other_rows)
     assert "workbuddy_intl" in gateway.LANE_PLATFORM

@@ -6,9 +6,9 @@ each one offer?". Account details (pool roster, per-account call counts, etc.)
 are intentionally no longer returned.
 
 Proxyability comes from ``manifest.PROXYABLE_PLATFORM_IDS``. ``workbuddy_cn``
-is not proxyable by owner instruction, so it never appears here; a newly added
-provider enters the list automatically once it is marked proxyable in the
-manifest and has at least one usable account.
+is not proxyable by owner instruction, so it never appears here; ``workbuddy_intl``
+is exposed by owner request. A newly added provider enters the list automatically
+once it is marked proxyable in the manifest and has at least one usable account.
 
 Model discovery
 ---------------

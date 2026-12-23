@@ -662,10 +662,14 @@ def test_channel_status_and_stats_tolerate_hidden_intl_lane(settings):
             )
         channels = client.get("/api/v1/gateway/channels")
         assert channels.status_code == 200, channels.text
-        assert all(
-            row["channel"] != "workbuddy_intl"
-            for row in channels.json()["channels"]
-        )
+        intl_rows = [
+            row for row in channels.json()["channels"]
+            if row["channel"] == "workbuddy_intl"
+        ]
+        assert len(intl_rows) == 1
+        assert intl_rows[0]["platform_id"] == "workbuddy_intl"
+        assert intl_rows[0]["models"] == gateway.LANE_MODELS["workbuddy_intl"]
+        assert intl_rows[0]["models_status"] == "static"
         stats = client.get("/api/v1/gateway/stats?period=today")
         assert stats.status_code == 200, stats.text
         assert isinstance(stats.json()["points"], list)

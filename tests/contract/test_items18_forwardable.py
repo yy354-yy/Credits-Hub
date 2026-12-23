@@ -27,6 +27,9 @@ def test_forwardable_category_filter_and_platform_out(authed):
     # does not support check-in, so it is not forwardable.
     assert by_id["workbuddy_cn"]["forwardable"] is False
     assert by_id["workbuddy_cn"]["category"] == "checkin_only"
+    # workbuddy_intl is exposed as proxyable per owner request (2026-12-23).
+    assert by_id["workbuddy_intl"]["forwardable"] is True
+    assert by_id["workbuddy_intl"]["category"] == "forwardable"
     assert by_id["zhima_cn"]["forwardable"] is False
     assert by_id["zhima_cn"]["category"] == "other"
     assert by_id["zhima_cn"]["categories"] == []
@@ -35,17 +38,24 @@ def test_forwardable_category_filter_and_platform_out(authed):
     assert manifest.is_proxyable("zhima_cn") is True
     assert manifest.is_proxyable("workbuddy_cn") is False
     assert manifest.is_forwardable("workbuddy_cn") is False
+    assert manifest.is_proxyable("workbuddy_intl") is True
+    assert manifest.is_forwardable("workbuddy_intl") is True
 
     filtered = authed.get("/api/v1/platforms?category=forwardable")
     assert filtered.status_code == 200, filtered.text
     assert {item["platform_id"] for item in filtered.json()["items"]} == {
         "minimax_cn",
         "trae_cn",
+        "workbuddy_intl",
     }
     by_flag = authed.get("/api/v1/platforms?forwardable=true").json()["items"]
-    assert {item["platform_id"] for item in by_flag} == {"minimax_cn", "trae_cn"}
+    assert {item["platform_id"] for item in by_flag} == {
+        "minimax_cn",
+        "trae_cn",
+        "workbuddy_intl",
+    }
     not_forwardable = authed.get("/api/v1/platforms?forwardable=false").json()["items"]
-    assert len(not_forwardable) == len(all_items) - 2
+    assert len(not_forwardable) == len(all_items) - 3
     assert all(item["forwardable"] is False for item in not_forwardable)
 
     assert authed.get("/api/v1/platforms?category=unknown").status_code == 422
@@ -62,7 +72,11 @@ def test_migration_009_seeds_and_repairs_forwardable(authed):
         assert conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='announcements'"
         ).fetchone() is not None
-    assert {pid for pid, flag in rows.items() if flag} == {"minimax_cn", "trae_cn"}
+    assert {pid for pid, flag in rows.items() if flag} == {
+        "minimax_cn",
+        "trae_cn",
+        "workbuddy_intl",
+    }
 
     # Simulate drifted/legacy data: restart migration realigns from manifest.
     with db.write() as conn:
