@@ -64,7 +64,7 @@ def test_forwardable_category_filter_and_platform_out(authed):
 
 def test_migration_009_seeds_and_repairs_forwardable(authed):
     db = authed.app.state.db
-    assert LATEST_VERSION == 10
+    assert LATEST_VERSION == 11
     with db.read() as conn:
         rows = {
             row["id"]: row["forwardable"]

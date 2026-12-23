@@ -147,11 +147,14 @@ def create_login_session(
             method=body.method,
             payload=body.payload,
             bound_account_id=body.account_id,
+            # 普通用户发起的登录，建出来的账号在创建时就写上归属；管理员保持
+            # 共享池（NULL）。二维码/设备码把发起人也记在 auth_sessions 上，
+            # 后台轮询或调度器完成时同样能正确落 owner。
+            owner_user_id=None if auth.is_admin else int(auth.user_id or 0) or None,
         )
     except login_sessions.SessionError as exc:
         raise ApiError(exc.code, exc.message, exc.status) from exc
-    # 同步完成的登录（PAT/IMPORT/SMS）当场就把账号归属定下来；二维码/设备码由
-    # GET /auth/sessions/{id} 拿到 AUTHORIZED 时再认领。
+    # 兼容升级前遗留的无主账号：老会话仍按原规则在轮询到 AUTHORIZED 时认领。
     if not auth.is_admin:
         ownership.claim_from_session(db, payload, auth.user_id)
     return payload
@@ -191,10 +194,13 @@ def get_login_session(
 ):
     db = get_db(request)
     cipher = get_cipher(request)
+    owner = login_sessions.session_owner(db, session_id)
+    if owner is not None and not auth.is_admin and owner != int(auth.user_id or -1):
+        raise ApiError("NOT_FOUND", "登录会话不存在", 404)
     payload = login_sessions.get(db, cipher, session_id)
     if payload is None:
         raise ApiError("NOT_FOUND", "登录会话不存在", 404)
-    # 普通用户扫码/设备码成功后，新建的账号归发起登录的人；管理员登录的是共享账号。
+    # 兼容升级前遗留的无主账号；新会话在创建账号时已经写入 owner。
     if not auth.is_admin:
         ownership.claim_from_session(db, payload, auth.user_id)
     return payload
@@ -207,6 +213,9 @@ def cancel_login_session(
     _auth: AuthContext = Depends(require_csrf),
 ):
     db = get_db(request)
+    owner = login_sessions.session_owner(db, session_id)
+    if owner is not None and not _auth.is_admin and owner != int(_auth.user_id or -1):
+        raise ApiError("NOT_FOUND", "登录会话不存在", 404)
     try:
         if not login_sessions.cancel(db, session_id):
             raise ApiError("NOT_FOUND", "登录会话不存在", 404)

@@ -111,6 +111,7 @@ def create(
     payload: dict | None,
     bound_account_id: str | None = None,
     transport: httpx.BaseTransport | None = None,
+    owner_user_id: int | None = None,
 ) -> dict:
     if platform_id not in PROVIDER_METHODS:
         raise SessionError("CONTRACT_NOT_VERIFIED", "该平台尚未接入这种登录方式", 409)
@@ -131,6 +132,8 @@ def create(
             account = repo.get_account(conn, bound_account_id)
         if account is None or account["archived_at"] is not None:
             raise SessionError("NOT_FOUND", "账号不存在", 404)
+        if owner_user_id is not None and account.get("owner_user_id") != int(owner_user_id):
+            raise SessionError("NOT_FOUND", "账号不存在", 404)
         if account["platform_id"] != platform_id:
             raise SessionError("CONTRACT_NOT_VERIFIED", "账号不属于该平台", 409)
 
@@ -147,6 +150,7 @@ def create(
             payload=pat_payload,
             bound_account_id=bound_account_id,
             transport=transport,
+            owner_user_id=owner_user_id,
         )
     if platform_id == ZHIMA_PLATFORM_ID:
         return _create_sms(
@@ -156,6 +160,7 @@ def create(
             method=chosen or "SMS",
             payload=body,
             bound_account_id=bound_account_id,
+            owner_user_id=owner_user_id,
         )
     if platform_id in DEVICE_MODULES and chosen == "DEVICE_CODE":
         return _create_device(
@@ -164,6 +169,7 @@ def create(
             region=region,
             bound_account_id=bound_account_id,
             transport=transport,
+            owner_user_id=owner_user_id,
         )
     return _create_import(
         db,
@@ -173,6 +179,7 @@ def create(
         payload=body,
         bound_account_id=bound_account_id,
         transport=transport,
+        owner_user_id=owner_user_id,
     )
 
 
@@ -194,6 +201,7 @@ def _create_sms(
     method: str,
     payload: dict,
     bound_account_id: str | None,
+    owner_user_id: int | None = None,
 ) -> dict:
     """手机号 + 短信验证码登录，同步完成：成功即 AUTHORIZED，不需要轮询。
 
@@ -251,6 +259,7 @@ def _create_sms(
             local_time="08:00",
             fallback_time="09:00",
             window_start="07:00",
+            owner_user_id=owner_user_id,
         )
     except _BindError as exc:
         return _terminal(
@@ -286,6 +295,7 @@ def _create_pat(
     payload: dict,
     bound_account_id: str | None,
     transport: httpx.BaseTransport | None,
+    owner_user_id: int | None = None,
 ) -> dict:
     base = qoder_real.base_for(platform_id)
     label = qoder_real.label_for(platform_id)
@@ -360,6 +370,7 @@ def _create_pat(
             local_time="10:05",
             fallback_time="10:15",
             window_start="09:50",
+            owner_user_id=owner_user_id,
         )
     except _BindError as exc:
         return _terminal(
@@ -388,6 +399,7 @@ def _create_device(
     region: str,
     bound_account_id: str | None,
     transport: httpx.BaseTransport | None,
+    owner_user_id: int | None = None,
 ) -> dict:
     module = DEVICE_MODULES[platform_id]
     try:
@@ -419,8 +431,8 @@ def _create_device(
             "INSERT INTO auth_sessions(id, platform_id, region, method, state, "
             "upstream_state, auth_url, user_code, verify_url, expires_at, "
             "poll_after_ms, account_id, bound_account_id, safe_reason, "
-            "created_at, updated_at) "
-            "VALUES (?, ?, ?, 'DEVICE_CODE', 'PENDING', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+            "created_at, updated_at, owner_user_id) "
+            "VALUES (?, ?, ?, 'DEVICE_CODE', 'PENDING', ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
             (
                 session_id,
                 platform_id,
@@ -434,6 +446,7 @@ def _create_device(
                 bound_account_id,
                 moment,
                 moment,
+                owner_user_id,
             ),
         )
         repo.audit(
@@ -537,6 +550,9 @@ def _poll_device_code(db, cipher, row: dict, transport, module) -> None:
             local_time="09:00",
             fallback_time="09:30",
             window_start="08:00",
+            owner_user_id=(
+                int(row["owner_user_id"]) if row.get("owner_user_id") is not None else None
+            ),
         )
     except _BindError as exc:
         _finish(db, row["id"], "FAILED", reason=exc.reason)
@@ -635,6 +651,7 @@ def _create_import(
     payload: dict,
     bound_account_id: str | None,
     transport: httpx.BaseTransport | None,
+    owner_user_id: int | None = None,
 ) -> dict:
     raw = payload.get("auth_json")
     if isinstance(raw, dict):
@@ -684,6 +701,7 @@ def _create_import(
             local_time="09:00",
             fallback_time="09:30",
             window_start="08:00",
+            owner_user_id=owner_user_id,
         )
     except _BindError as exc:
         return _terminal(
@@ -808,12 +826,29 @@ class _BindError(Exception):
         self.reason = reason
 
 
-def _find_by_uid(db, cipher, platform_id: str, uid: str) -> dict | None:
+def _find_by_uid(
+    db, cipher, platform_id: str, uid: str, owner_user_id: int | None = None
+) -> dict | None:
+    """Find an existing account within the requester's own ownership boundary.
+
+    Never reuse another user's private account (or claim a shared account by
+    logging in with the same upstream uid). Admins only dedupe inside the
+    shared pool (owner_user_id IS NULL).
+    """
     with db.read() as conn:
-        accounts, _ = repo.list_accounts(conn, limit=500, platform_id=platform_id)
-    for account in accounts:
-        if account["archived_at"] is not None:
-            continue
+        if owner_user_id is None:
+            rows = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
+                "AND owner_user_id IS NULL",
+                (platform_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND archived_at IS NULL "
+                "AND owner_user_id=?",
+                (platform_id, int(owner_user_id)),
+            ).fetchall()
+    for account in (dict(row) for row in rows):
         with db.read() as conn:
             auth = credentials.load_cli_auth(conn, cipher, account)
         if auth is not None and auth.get("uid") == uid:
@@ -848,10 +883,13 @@ def _bind_account(
     local_time: str,
     fallback_time: str,
     window_start: str,
+    owner_user_id: int | None = None,
 ) -> dict:
     with _LOCK:
         account = (
-            _find_by_uid(db, cipher, platform_id, uid)
+            _find_by_uid(
+                db, cipher, platform_id, uid, owner_user_id=owner_user_id
+            )
             if bound_account_id is None
             else None
         )
@@ -859,6 +897,10 @@ def _bind_account(
             if bound_account_id is not None:
                 account = repo.get_account(conn, bound_account_id)
                 if account is None:
+                    raise _BindError("账号不存在")
+                if owner_user_id is not None and account.get("owner_user_id") != int(
+                    owner_user_id
+                ):
                     raise _BindError("账号不存在")
                 existing = credentials.load_cli_auth(conn, cipher, account)
                 # Key-only providers expose no stable user ID. Rotate the key in this slot.
@@ -877,6 +919,7 @@ def _bind_account(
                     auth_status="VALID",
                     enabled=False,
                     eligibility="UNKNOWN",
+                    owner_user_id=owner_user_id,
                 )
                 repo.upsert_schedule(
                     conn,

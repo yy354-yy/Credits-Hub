@@ -323,10 +323,10 @@ def test_publish_event_also_uses_legacy_configured_channel(authed):
 
 def test_migration_010_upgrades_legacy_announcements_and_creates_channels(tmp_path):
     from app.db.connection import Database
-    from app.db.migrate import migrate, schema_version
+    from app.db.migrate import LATEST_VERSION, migrate, schema_version
 
     db = Database(tmp_path / "hub.sqlite")
-    assert migrate(db) == 10
+    assert migrate(db) == LATEST_VERSION
     with db.write() as conn:
         conn.execute("DROP TABLE announcements")
         conn.execute(
@@ -353,8 +353,12 @@ def test_migration_010_upgrades_legacy_announcements_and_creates_channels(tmp_pa
         )
         conn.execute("DROP TABLE notification_channels")
         conn.execute("DELETE FROM schema_version WHERE version=10")
-    assert schema_version(db=db) == 9
-    assert migrate(db) == 10
+    # 010 is pending again even though a newer migration (011) is still applied.
+    with db.read() as conn:
+        applied = {int(row[0]) for row in conn.execute("SELECT version FROM schema_version")}
+    assert 10 not in applied
+    assert schema_version(db=db) == LATEST_VERSION
+    assert migrate(db) == LATEST_VERSION
     with db.read() as conn:
         row = repo.get_announcement(conn, "ann-legacy")
         assert row["title"] == "旧公告"
