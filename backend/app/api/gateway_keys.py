@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from ..core.clock import now_ts, to_iso
@@ -43,8 +43,18 @@ TZ_OFFSET = 8 * 3600
 class KeyCreateBody(BaseModel):
     name: str = Field(default="默认密钥", max_length=60)
     channels: list[str] = Field(default_factory=list)
+    account_ids: list[str] = Field(default_factory=list)
     rpm_limit: int = Field(default=0, ge=0, le=100000)
     daily_limit: int = Field(default=0, ge=0, le=10000000)
+
+
+class KeyUpdateBody(BaseModel):
+    name: str | None = Field(default=None, max_length=60)
+    channels: list[str] | None = None
+    account_ids: list[str] | None = None
+    rpm_limit: int | None = Field(default=None, ge=0, le=100000)
+    daily_limit: int | None = Field(default=None, ge=0, le=10000000)
+    enabled: bool | None = None
 
 
 def _target_user(auth: AuthContext, user_id: int | None) -> int | None:
@@ -78,11 +88,24 @@ def create_key(request: Request, body: KeyCreateBody,
     if owner_id is None:
         raise ApiError("AUTH_REQUIRED", "当前会话是旧版本登录态，请退出后重新登录再建密钥", 401)
     channels = ",".join(c.strip() for c in body.channels if c.strip())
+    account_ids = users_service.validate_key_accounts(
+        db,
+        actor_user_id=int(owner_id),
+        is_admin=auth.is_admin,
+        account_ids=body.account_ids,
+        channels=channels,
+    )
     plain = users_service.issue_key(
         db, int(owner_id), body.name.strip() or "默认密钥",
         channels, body.rpm_limit, body.daily_limit, cipher=get_cipher(request),
+        account_ids=account_ids,
     )
-    return {"key": plain, "note": "完整 Key 也可以随时在列表里点「复制」取回", "prefix": plain[:14]}
+    return {
+        "key": plain,
+        "note": "完整 Key 也可以随时在列表里点「复制」取回",
+        "prefix": plain[:14],
+        "account_ids": account_ids,
+    }
 
 
 @router.get("/keys/{key_id}/secret")
@@ -117,15 +140,160 @@ def rotate_key(request: Request, key_id: int, auth: AuthContext = Depends(requir
     return {"key": plain, "prefix": plain[:14]}
 
 
-@router.patch("/keys/{key_id}")
-def update_key(request: Request, key_id: int, enabled: bool,
-               auth: AuthContext = Depends(require_csrf)):
+def _update_key(
+    request: Request,
+    key_id: int,
+    body: KeyUpdateBody | None,
+    enabled_query: bool | None,
+    auth: AuthContext,
+    *,
+    replace: bool,
+) -> dict[str, Any]:
     db = get_db(request)
-    ok = users_service.set_key(db, key_id, None if auth.is_admin else auth.user_id,
-                               enabled=enabled)
+    existing = users_service.get_key(db, key_id)
+    if existing is None or (
+        not auth.is_admin and int(existing["user_id"]) != int(auth.user_id or -1)
+    ):
+        raise ApiError("NOT_FOUND", "密钥不存在", 404)
+
+    existing_channels = str(existing.get("channels") or "")
+    channels_value: str | None = None
+    if body is not None and body.channels is not None:
+        channels_value = ",".join(c.strip() for c in body.channels if c.strip())
+    effective_channels = channels_value if channels_value is not None else existing_channels
+
+    account_ids_value: list[str] | None
+    if body is not None and body.account_ids is not None:
+        account_ids_value = users_service.validate_key_accounts(
+            db,
+            actor_user_id=auth.user_id,
+            is_admin=auth.is_admin,
+            account_ids=body.account_ids,
+            channels=effective_channels,
+        )
+    elif replace:
+        # PUT replaces the selection; omitted account_ids means "all accounts".
+        account_ids_value = []
+    elif channels_value is not None:
+        # Channels changed without an explicit selection: keep only accounts
+        # that still belong to the new channel set.
+        account_ids_value = users_service.filter_key_account_ids(
+            db, existing.get("account_ids"), effective_channels
+        )
+    else:
+        account_ids_value = None
+
+    enabled_value = body.enabled if body is not None and body.enabled is not None else enabled_query
+    ok = users_service.update_key(
+        db,
+        key_id,
+        None if auth.is_admin else auth.user_id,
+        name=body.name if body is not None else None,
+        channels=channels_value,
+        account_ids=(
+            ",".join(account_ids_value) if account_ids_value is not None else None
+        ),
+        rpm_limit=body.rpm_limit if body is not None else None,
+        daily_limit=body.daily_limit if body is not None else None,
+        enabled=enabled_value,
+    )
     if not ok:
         raise ApiError("NOT_FOUND", "密钥不存在", 404)
-    return {"ok": True}
+    final_ids = (
+        account_ids_value
+        if account_ids_value is not None
+        else users_service.parse_account_ids(existing.get("account_ids"))
+    )
+    return {"ok": True, "account_ids": final_ids}
+
+
+@router.patch("/keys/{key_id}")
+def update_key(
+    request: Request,
+    key_id: int,
+    body: KeyUpdateBody | None = Body(default=None),
+    enabled: bool | None = Query(default=None),
+    auth: AuthContext = Depends(require_csrf),
+):
+    """Partial update: only provided fields change (``?enabled=`` kept for old UI)."""
+    return _update_key(request, key_id, body, enabled, auth, replace=False)
+
+
+@router.put("/keys/{key_id}")
+def replace_key(
+    request: Request,
+    key_id: int,
+    body: KeyUpdateBody | None = Body(default=None),
+    enabled: bool | None = Query(default=None),
+    auth: AuthContext = Depends(require_csrf),
+):
+    """PUT-style update; omitted account_ids resets the pool to all accounts."""
+    return _update_key(request, key_id, body, enabled, auth, replace=True)
+
+
+@router.get("/key-accounts")
+def key_accounts(
+    request: Request,
+    channels: str | None = Query(default=None, max_length=256),
+    auth: AuthContext = Depends(require_session),
+):
+    """Accounts selectable for a Key's consumption pool (no credentials exposed)."""
+    db = get_db(request)
+    wanted = [c.strip() for c in (channels or "").split(",") if c.strip()]
+    platform_filter: set[str] | None = None
+    if wanted:
+        platform_filter = {
+            lanes.LANE_PLATFORM[c] for c in wanted if c in lanes.LANE_PLATFORM
+        }
+    clauses = ["archived_at IS NULL"]
+    params: list[Any] = []
+    if not auth.is_admin:
+        clauses.append("(owner_user_id=? OR owner_user_id IS NULL)")
+        params.append(auth.user_id if auth.user_id is not None else -1)
+    if platform_filter is not None:
+        if not platform_filter:
+            return {"accounts": []}
+        clauses.append(
+            "platform_id IN (" + ",".join("?" for _ in platform_filter) + ")"
+        )
+        params.extend(sorted(platform_filter))
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT id, label, platform_id, owner_user_id, enabled, auth_status "
+            "FROM accounts WHERE " + " AND ".join(clauses) +
+            " ORDER BY platform_id, label, id",
+            params,
+        ).fetchall()
+    accounts: list[dict[str, Any]] = []
+    for row in rows:
+        platform_id = str(row["platform_id"])
+        platform_channels = [
+            channel for channel, pid in lanes.LANE_PLATFORM.items()
+            if pid == platform_id
+        ]
+        requested_for_platform = [
+            c for c in wanted if lanes.LANE_PLATFORM.get(c) == platform_id
+        ]
+        if requested_for_platform:
+            channel = requested_for_platform[0]
+        elif platform_channels:
+            channel = platform_channels[0]
+        else:
+            channel = platform_id
+        owner = row["owner_user_id"]
+        accounts.append(
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "platform_id": platform_id,
+                "channel": channel,
+                "owner_user_id": owner,
+                "shared": owner is None,
+                "enabled": bool(row["enabled"]),
+                "auth_status": row["auth_status"],
+            }
+        )
+    return {"accounts": accounts}
 
 
 @router.delete("/keys/{key_id}", status_code=204)

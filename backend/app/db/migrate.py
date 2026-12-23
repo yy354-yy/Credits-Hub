@@ -11,7 +11,7 @@ from ..core.errors import ConfigError
 from .connection import Database
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
-LATEST_VERSION = 10
+LATEST_VERSION = 11
 _LATEST_VERSION = LATEST_VERSION
 
 

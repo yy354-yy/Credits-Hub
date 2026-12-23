@@ -26,6 +26,7 @@ from ..db import repositories as repo
 from . import credentials
 from . import workbuddy_sanitize
 from . import zhima_lane
+from .users import parse_account_ids
 
 # channel -> Hub platform id
 TRAE_FUNCTIONS = {"traecode": "solo_agent", "traework": "solo_work_lite"}
@@ -220,39 +221,76 @@ def _tool_input(raw: Any) -> dict[str, Any]:
 MAX_POOL_ATTEMPTS = 3
 
 
-def pool_accounts(db: Database, user_id: int | None, channel: str) -> list[dict[str, Any]]:
+def pool_accounts(
+    db: Database,
+    user_id: int | None,
+    channel: str,
+    *,
+    key: dict[str, Any] | None = None,
+    account_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """可用账号池，按「用得最少、最久没用」排序：自己的账号优先，其次共享账号。
 
     2026-12-18：以前 ``pick_account`` 只取 ``updated_at DESC`` 的第一条，等于
     永远压在同一个账号上（多登录几个 workbuddy 账号也只用其中一个），那个账号
     过期/限流就整条通道挂掉。现在按 ``gateway_usage`` 的实际用量轮转，
     调用方还能顺着这个列表做故障切换。
+
+    2026-12-24：Key 可配置消费账号池（``gateway_keys.account_ids``）。非空时
+    只保留选中账号与上述可用规则的交集；空表示沿用全部可用账号。
     """
     platform_id = LANE_PLATFORM.get(channel)
     if not platform_id:
         return []
+    selected = (
+        parse_account_ids(account_ids)
+        if account_ids is not None
+        else parse_account_ids((key or {}).get("account_ids"))
+    )
+    # Admin-owned keys may consume any explicitly selected account. Normal
+    # user keys always keep the original own-or-shared pool restriction.
+    admin_selected = bool(selected) and str((key or {}).get("role") or "") == "admin"
+    uid = user_id if user_id is not None else -1
+    clauses = [
+        "a.platform_id=?",
+        "a.archived_at IS NULL",
+        "a.enabled=1",
+        "a.auth_status='VALID'",
+    ]
+    params: list[Any] = [platform_id]
+    if not admin_selected:
+        clauses.append("(a.owner_user_id=? OR a.owner_user_id IS NULL)")
+        params.append(uid)
+    if selected:
+        clauses.append("a.id IN (" + ",".join("?" for _ in selected) + ")")
+        params.extend(selected)
+    params.append(uid)
+    sql = (
+        "SELECT a.*, "
+        "(SELECT MAX(u.created_at) FROM gateway_usage u WHERE u.account_id=a.id) AS pool_last_used, "
+        "(SELECT COUNT(*) FROM gateway_usage u WHERE u.account_id=a.id) AS pool_calls, "
+        "(SELECT COALESCE(SUM(u.tokens_in + u.tokens_out), 0) FROM gateway_usage u "
+        " WHERE u.account_id=a.id) AS pool_tokens "
+        "FROM accounts a "
+        "WHERE " + " AND ".join(clauses) + " "
+        "ORDER BY CASE WHEN a.owner_user_id=? THEN 0 ELSE 1 END, "
+        "COALESCE(pool_last_used, 0) ASC, pool_calls ASC, a.updated_at DESC, a.id ASC"
+    )
     with db.read() as conn:
-        rows = conn.execute(
-            "SELECT a.*, "
-            "(SELECT MAX(u.created_at) FROM gateway_usage u WHERE u.account_id=a.id) AS pool_last_used, "
-            "(SELECT COUNT(*) FROM gateway_usage u WHERE u.account_id=a.id) AS pool_calls, "
-            "(SELECT COALESCE(SUM(u.tokens_in + u.tokens_out), 0) FROM gateway_usage u "
-            " WHERE u.account_id=a.id) AS pool_tokens "
-            "FROM accounts a "
-            "WHERE a.platform_id=? AND a.archived_at IS NULL "
-            "AND a.enabled=1 AND a.auth_status='VALID' "
-            "AND (a.owner_user_id=? OR a.owner_user_id IS NULL) "
-            "ORDER BY CASE WHEN a.owner_user_id=? THEN 0 ELSE 1 END, "
-            "COALESCE(pool_last_used, 0) ASC, pool_calls ASC, a.updated_at DESC, a.id ASC",
-            (platform_id, user_id if user_id is not None else -1,
-             user_id if user_id is not None else -1),
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [dict(row) for row in rows]
 
 
-def pick_account(db: Database, user_id: int | None, channel: str) -> dict[str, Any] | None:
+def pick_account(
+    db: Database,
+    user_id: int | None,
+    channel: str,
+    *,
+    key: dict[str, Any] | None = None,
+    account_ids: list[str] | None = None,
+) -> dict[str, Any] | None:
     """池子里排在最前面的那个账号（保留旧签名，内部改成按用量轮转）。"""
-    accounts = pool_accounts(db, user_id, channel)
+    accounts = pool_accounts(db, user_id, channel, key=key, account_ids=account_ids)
     return accounts[0] if accounts else None
 
 
@@ -351,7 +389,13 @@ async def arefresh_zhima_account(
     return fresh
 
 
-def lane_available(db: Database, user_id: int | None, *, own_details_only: bool = False) -> dict[str, Any]:
+def lane_available(
+    db: Database,
+    user_id: int | None,
+    *,
+    own_details_only: bool = False,
+    key: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Which lanes this user can actually call right now, plus the account pool.
 
     2026-12-18：``pool`` 列出该通道里能轮转的账号及各自的调用数/Token 数/最近
@@ -359,7 +403,7 @@ def lane_available(db: Database, user_id: int | None, *, own_details_only: bool 
     """
     out: dict[str, Any] = {}
     for channel, platform_id in LANE_PLATFORM.items():
-        pool = pool_accounts(db, user_id, channel)
+        pool = pool_accounts(db, user_id, channel, key=key)
         # Shared lanes remain callable without exposing the shared pool roster.
         available = bool(pool)
         if own_details_only:
@@ -1288,18 +1332,36 @@ def quota(channel: str, sec: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def route(model: str, key: dict[str, Any] | None) -> tuple[str | None, str]:
-    """``wb/auto`` -> ("workbuddy", "auto"); plain model -> the key's default lane."""
+def route(
+    model: str,
+    key: dict[str, Any] | None,
+    *,
+    candidate_channels: list[str] | None = None,
+) -> tuple[str | None, str]:
+    """``wb/auto`` -> ("workbuddy", "auto"); plain model -> the key's default lane.
+
+    ``candidate_channels`` (optional) narrows/orders the lanes considered for a
+    plain model name — used when the Key selects specific accounts so a bare
+    model picks a lane that actually has one of those accounts.
+    """
     head, _, tail = (model or "").partition("/")
     lane = ALIASES.get(head.lower())
     if lane:
         return lane, tail or (LANE_MODELS.get(lane) or [""])[0]
     allowed = [c.strip() for c in str((key or {}).get("channels") or "").split(",") if c.strip()]
-    for name in (allowed or list(LANE_PLATFORM)):
+    preferred: list[str] = []
+    if candidate_channels is not None:
+        preferred = [
+            name for name in candidate_channels
+            if name in LANE_PLATFORM and (not allowed or name in allowed)
+        ]
+    order = preferred or allowed or list(LANE_PLATFORM)
+    for name in order:
         if model in LANE_MODELS.get(name, []):
             return name, model
-    if allowed:
-        name = allowed[0]
+    fallback = preferred or allowed
+    if fallback:
+        name = fallback[0]
         return name, model or (LANE_MODELS.get(name) or [""])[0]
     return None, model
 

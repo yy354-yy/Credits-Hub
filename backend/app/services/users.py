@@ -212,9 +212,145 @@ def drop_session(db: Database, token_hash: str) -> None:
 # --------------------------------------------------------------------------- #
 # gateway keys
 # --------------------------------------------------------------------------- #
+def parse_account_ids(value: Any) -> list[str]:
+    """Normalize a stored CSV / request list into a deduped ordered id list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = value.split(",")
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        raw = [value]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def serialize_account_ids(value: Any) -> str:
+    return ",".join(parse_account_ids(value))
+
+
+def _gateway_channels_for_platform(platform_id: str) -> list[str]:
+    from .gateway import LANE_PLATFORM
+
+    return [channel for channel, pid in LANE_PLATFORM.items() if pid == platform_id]
+
+
+def validate_key_accounts(
+    db: Database,
+    *,
+    actor_user_id: int | None,
+    is_admin: bool,
+    account_ids: Any,
+    channels: Any,
+) -> list[str]:
+    """Validate a Key's account selection and return the deduped id list.
+
+    Rules: every id must exist, be unarchived, belong to a gateway-capable
+    platform, and (when channels is non-empty) map into one of those channels.
+    Normal users may only pick their own or shared accounts; admins may pick
+    any account.
+    """
+    ids = parse_account_ids(account_ids)
+    if not ids:
+        return []
+    if isinstance(channels, str):
+        allowed = [c.strip() for c in channels.split(",") if c.strip()]
+    else:
+        allowed = [str(c).strip() for c in (channels or []) if str(c).strip()]
+    placeholders = ",".join("?" for _ in ids)
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT id, platform_id, owner_user_id, archived_at FROM accounts "
+            f"WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
+    by_id = {str(row["id"]): dict(row) for row in rows}
+    for account_id in ids:
+        row = by_id.get(account_id)
+        if row is None:
+            raise ApiError("VALIDATION_ERROR", f"账号 {account_id} 不存在", 422)
+        if row.get("archived_at") is not None:
+            raise ApiError(
+                "VALIDATION_ERROR", f"账号 {account_id} 已归档，不能加入 Key 消费池", 422
+            )
+        owner = row.get("owner_user_id")
+        if not is_admin and owner is not None and int(owner) != int(actor_user_id or -1):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"账号 {account_id} 不属于当前用户，不能加入 Key 消费池",
+                422,
+            )
+        account_channels = _gateway_channels_for_platform(str(row["platform_id"]))
+        if not account_channels:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"账号 {account_id} 所在平台不支持网关转发，不能加入 Key 消费池",
+                422,
+            )
+        if allowed and not any(channel in allowed for channel in account_channels):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"账号 {account_id} 不属于该 Key 已选择的通道，不能加入 Key 消费池",
+                422,
+            )
+    return ids
+
+
+def filter_key_account_ids(
+    db: Database, account_ids: Any, channels: Any
+) -> list[str]:
+    """Drop stored selections that no longer exist/are archived/conflict with channels."""
+    ids = parse_account_ids(account_ids)
+    if not ids:
+        return []
+    if isinstance(channels, str):
+        allowed = [c.strip() for c in channels.split(",") if c.strip()]
+    else:
+        allowed = [str(c).strip() for c in (channels or []) if str(c).strip()]
+    placeholders = ",".join("?" for _ in ids)
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT id, platform_id, archived_at FROM accounts "
+            f"WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
+    by_id = {str(row["id"]): dict(row) for row in rows}
+    out: list[str] = []
+    for account_id in ids:
+        row = by_id.get(account_id)
+        if row is None or row.get("archived_at") is not None:
+            continue
+        account_channels = _gateway_channels_for_platform(str(row["platform_id"]))
+        if not account_channels:
+            continue
+        if allowed and not any(channel in allowed for channel in account_channels):
+            continue
+        out.append(account_id)
+    return out
+
+
+def get_key(db: Database, key_id: int) -> dict[str, Any] | None:
+    with db.read() as conn:
+        row = conn.execute(
+            "SELECT * FROM gateway_keys WHERE id=?", (int(key_id),)
+        ).fetchone()
+    return _one(row)
+
+
 def list_keys(db: Database, user_id: int | None = None) -> list[dict[str, Any]]:
     sql = (
-        "SELECT k.id, k.user_id, u.username, k.name, k.prefix, k.channels, k.rpm_limit, "
+        "SELECT k.id, k.user_id, u.username, k.name, k.prefix, k.channels, "
+        "k.account_ids, k.rpm_limit, "
         "k.daily_limit, k.enabled, k.created_at, k.last_used_at, "
         "(k.key_secret IS NOT NULL) AS has_secret "
         "FROM gateway_keys k LEFT JOIN users u ON u.id=k.user_id"
@@ -226,7 +362,12 @@ def list_keys(db: Database, user_id: int | None = None) -> list[dict[str, Any]]:
     sql += " ORDER BY k.id DESC"
     with db.read() as conn:
         rows = conn.execute(sql, params).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["account_ids"] = parse_account_ids(item.get("account_ids"))
+        out.append(item)
+    return out
 
 
 def issue_key(
@@ -237,14 +378,16 @@ def issue_key(
     rpm_limit: int = 0,
     daily_limit: int = 0,
     cipher=None,
+    account_ids: Any = "",
 ) -> str:
     plain = KEY_PREFIX + secrets.token_hex(24)
     with db.write() as conn:
         cur = conn.execute(
-            "INSERT INTO gateway_keys(user_id, name, prefix, key_hash, channels, rpm_limit, "
-            "daily_limit, enabled, created_at) VALUES(?,?,?,?,?,?,?,1,?)",
+            "INSERT INTO gateway_keys(user_id, name, prefix, key_hash, channels, account_ids, "
+            "rpm_limit, daily_limit, enabled, created_at) VALUES(?,?,?,?,?,?,?,?,1,?)",
             (user_id, (name or "默认密钥")[:60], plain[:14], sha256_hex(plain),
-             (channels or "").strip(), max(0, int(rpm_limit)), max(0, int(daily_limit)), now_ts()),
+             (channels or "").strip(), serialize_account_ids(account_ids),
+             max(0, int(rpm_limit)), max(0, int(daily_limit)), now_ts()),
         )
         key_id = int(cur.lastrowid)
         # 加密留一份完整 Key，属主随时可以复制回来；没有 cipher（老测试）就只存哈希。
@@ -335,6 +478,56 @@ def set_key(db: Database, key_id: int, user_id: int | None, *, enabled: bool | N
         else:
             cur = conn.execute("UPDATE gateway_keys SET enabled=? WHERE id=? AND user_id=?",
                                (0 if enabled is False else 1, key_id, user_id))
+        return cur.rowcount > 0
+
+
+def update_key(
+    db: Database,
+    key_id: int,
+    user_id: int | None,
+    *,
+    name: str | None = None,
+    channels: str | None = None,
+    account_ids: Any = None,
+    rpm_limit: int | None = None,
+    daily_limit: int | None = None,
+    enabled: bool | None = None,
+) -> bool:
+    """Update provided fields of a Key; ``None`` means leave unchanged."""
+    sets: list[str] = []
+    params: list[Any] = []
+    if name is not None:
+        sets.append("name=?")
+        params.append((name or "默认密钥")[:60])
+    if channels is not None:
+        sets.append("channels=?")
+        params.append((channels or "").strip())
+    if account_ids is not None:
+        sets.append("account_ids=?")
+        params.append(serialize_account_ids(account_ids))
+    if rpm_limit is not None:
+        sets.append("rpm_limit=?")
+        params.append(max(0, int(rpm_limit)))
+    if daily_limit is not None:
+        sets.append("daily_limit=?")
+        params.append(max(0, int(daily_limit)))
+    if enabled is not None:
+        sets.append("enabled=?")
+        params.append(1 if enabled else 0)
+    with db.write() as conn:
+        if not sets:
+            sql = "SELECT id FROM gateway_keys WHERE id=?"
+            check_params: list[Any] = [int(key_id)]
+            if user_id is not None:
+                sql += " AND user_id=?"
+                check_params.append(int(user_id))
+            return conn.execute(sql, check_params).fetchone() is not None
+        sql = "UPDATE gateway_keys SET " + ", ".join(sets) + " WHERE id=?"
+        params.append(int(key_id))
+        if user_id is not None:
+            sql += " AND user_id=?"
+            params.append(int(user_id))
+        cur = conn.execute(sql, params)
         return cur.rowcount > 0
 
 
