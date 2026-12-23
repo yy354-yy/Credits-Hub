@@ -258,6 +258,10 @@ def _points_block(db, scoped: int | None, begin: int, finish: int) -> list[dict[
                 (platform_id, scoped, scoped),
             ).fetchall()
         account_ids = [str(r["id"]) for r in rows]
+        if not account_ids and channel == "workbuddy_intl":
+            # 新接入但尚未登录国际版账号时不发空的余额条目；其它通道保持
+            # 既有行为（已有契约测试依赖它们始终出现在积分区块里）。
+            continue
         snapshots = users_service.latest_balance_for_accounts(db, account_ids)
         remaining_total = 0.0
         seen_remaining = False
@@ -338,7 +342,7 @@ def channels(
     """只返回当前可用且可代理的通道，以及每个通道的模型名列表（不含账号明细）。
 
     旧的 ``accounts``/``pool``/``balanced`` 字段已按业主需求移除；不可代理的
-    通道（如 workbuddy，以及 workbuddy_intl 等未接入转发的通道）不再返回。
+    通道（如 workbuddy、workbuddy_intl）不再返回。
     ``refresh=true`` 会跳过模型缓存尝试重新拉取上游列表。
     """
     return _channel_status_response(request, auth, user_id, refresh=refresh)

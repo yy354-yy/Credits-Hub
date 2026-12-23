@@ -31,6 +31,7 @@ from . import zhima_lane
 TRAE_FUNCTIONS = {"traecode": "solo_agent", "traework": "solo_work_lite"}
 LANE_PLATFORM = {
     "workbuddy": "workbuddy_cn",
+    "workbuddy_intl": "workbuddy_intl",
     "minimax": "minimax_cn",
     "zhima": "zhima_cn",
     **dict.fromkeys(TRAE_FUNCTIONS, "trae_cn"),
@@ -40,6 +41,7 @@ LANE_TITLE = {
     "traework": "TRAE 工作版",
     # 通道名就是调用时要写的 model 前缀，不再加括号解释（界面清爽）。
     "workbuddy": "workbuddy",
+    "workbuddy_intl": "WorkBuddy Intl",
     "minimax": "minimax",
     "zhima": "zhima",
 }
@@ -68,6 +70,36 @@ LANE_MODELS = {
         # 小米这个 id 不带 xiaomi- 前缀；带前缀上游会报 11102 模型不存在。
         "mimo-v2.6-pro",
     ],
+    # WorkBuddy 国际版（www.workbuddy.ai）实测/目录里的模型 id。国际版没有
+    # hy4-flash（会挂起超时），不能把 CN 的模型直接映射过来。免费实测 200 的
+    # deepseek-v4.1-flash 放最前面作为默认/推荐；hy3 虽在 /v3/config 目录里，
+    # 实测上游返回 11102 model service info not found，已移除。图/视频模型不列入。
+    "workbuddy_intl": [
+        "deepseek-v4.1-flash",
+        "hy4-preview",
+        "glm-5.3-flash",
+        "glm-5.3",
+        "glm-5.2",
+        "minimax-m3.1-flash",
+        "kimi-k3.1-pro",
+        "kimi-k3",
+        "gpt-5.4",
+        "gpt-5.5",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "grok-4.7",
+        "gemini-3.8-flash",
+        "deepseek-v4.1-flash-sg",
+        "fast-model",
+        "balanced-model",
+        "primary-model",
+        "default-model",
+    ],
     "minimax": ["MiniMax-M3.1-Flash", "MiniMax-M3", "DeepSeek-Flash", "MiniMax-M4"],
     # 芝麻上游 2026-12-18 实测的完整清单（/copilot/providers/models/all）就这两个：
     # deepseek-v4.1-flash（supportsVision=0）、qwen4-35b-a3b（supportsVision=1）。
@@ -76,12 +108,15 @@ LANE_MODELS = {
 }
 ALIASES = {"trae": "traecode", **{k: k for k in TRAE_FUNCTIONS},
            "wb": "workbuddy", "workbuddy": "workbuddy",
+           "wbi": "workbuddy_intl", "workbuddy_intl": "workbuddy_intl",
            "mm": "minimax", "minimax": "minimax",
            "zm": "zhima", "zhima": "zhima"}
 
 WB_BASE = "https://copilot.tencent.com"
+WB_INTL_BASE = "https://www.workbuddy.ai"
 WB_CHAT = "/v2/chat/completions"
 WB_RESOURCE = "/v2/billing/meter/get-user-resource"
+WB_DEFAULT_SYSTEM = "You are a helpful assistant."
 MM_BASE = "https://agent.minimax.cn"
 MM_CHAT = "/mavis/api/v1/llm/v1/messages"
 MM_CREDIT = "/minimax-cloud/api/v1/credit/details"
@@ -235,10 +270,15 @@ def account_secret(db: Database, cipher, account: dict[str, Any]) -> dict[str, A
         raise LaneError(401, "该账号没有可用凭证，请在 Hub 里重新登录")
     if account["platform_id"] == "trae_cn":
         return data
+    default_domain = (
+        "www.workbuddy.ai"
+        if account.get("platform_id") == "workbuddy_intl"
+        else "www.codebuddy.cn"
+    )
     return {
         "token": data["access_token"],
         "user_id": data.get("uid") or "",
-        "domain": data.get("domain") or "www.codebuddy.cn",
+        "domain": data.get("domain") or default_domain,
         "refresh_token": data.get("refresh_token") or "",
         "expires_at": data.get("expires_at") or 0,
     }
@@ -437,9 +477,12 @@ def _wb_new_message_id() -> str:
     return raw.hex()
 
 
-def _wb_headers(sec: dict[str, Any]) -> dict[str, str]:
+def _wb_headers(sec: dict[str, Any], *, channel: str = "workbuddy") -> dict[str, str]:
     uid = str(sec.get("user_id") or "")
-    domain = str(sec.get("domain") or "www.codebuddy.cn")
+    default_domain = (
+        "www.workbuddy.ai" if channel == "workbuddy_intl" else "www.codebuddy.cn"
+    )
+    domain = str(sec.get("domain") or default_domain)
     if domain.strip().lower().endswith("workbuddy.ai"):
         origin = "https://www.workbuddy.ai"
         language = "en-US"
@@ -587,14 +630,28 @@ def _classify(
 # --------------------------------------------------------------------------- #
 # WorkBuddy
 # --------------------------------------------------------------------------- #
-def _wb_payload(body: dict[str, Any]) -> dict[str, Any]:
+def _wb_payload(body: dict[str, Any], *, require_system: bool = False) -> dict[str, Any]:
+    messages = workbuddy_sanitize.normalize_messages(body.get("messages") or [])
+    if require_system and isinstance(messages, list):
+        first_role = (
+            messages[0].get("role")
+            if messages and isinstance(messages[0], dict)
+            else None
+        )
+        if first_role != "system":
+            # WorkBuddy Intl rejects any request whose first message is not a
+            # system prompt (HTTP 400 code=11128 "first message is not system
+            # prompt").  Reuse the sanitized copy and prepend a default system
+            # turn; normalize_messages has already turned a leading developer
+            # message into system, so this never duplicates one.
+            messages.insert(0, {"role": "system", "content": WB_DEFAULT_SYSTEM})
     out = {
         "model": body.get("model") or "auto",
         # WorkBuddy's filter rejects exact client fingerprints (Claude Code /
         # Codex / DeepSeek Harness templates, bare 11128, billing-header keys)
         # and the OpenAI ``developer`` role with code 11128.  Clean only the
         # outbound copy; other lanes keep their payload untouched.
-        "messages": workbuddy_sanitize.normalize_messages(body.get("messages") or []),
+        "messages": messages,
         "stream": True,  # 上游只支持流式
         "max_tokens": int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096),
     }
@@ -632,20 +689,33 @@ def _wb_payload(body: dict[str, Any]) -> dict[str, Any]:
     return workbuddy_sanitize.sanitize_value(out)
 
 
+def _wb_base(channel: str) -> str:
+    return WB_INTL_BASE if channel == "workbuddy_intl" else WB_BASE
+
+
+def _wb_quota_unit(channel: str) -> str:
+    return "workbuddy_intl_credits" if channel == "workbuddy_intl" else "workbuddy_credits"
+
+
 async def wb_stream(
     sec: dict[str, Any],
     body: dict[str, Any],
     *,
     client: httpx.AsyncClient | None = None,
+    channel: str = "workbuddy",
 ) -> AsyncIterator[bytes]:
     """上游只支持流式；连接/读取中断重试一次（已经吐出内容后不再重试，避免重复增量）。"""
     http = client or get_async_client()
     sent = False
-    payload = _wb_payload(body)
+    payload = _wb_payload(body, require_system=channel == "workbuddy_intl")
     for attempt in (0, 1):
         try:
-            async with http.stream("POST", WB_BASE + WB_CHAT, headers=_wb_headers(sec),
-                                   json=payload) as resp:
+            async with http.stream(
+                "POST",
+                _wb_base(channel) + WB_CHAT,
+                headers=_wb_headers(sec, channel=channel),
+                json=payload,
+            ) as resp:
                 if resp.status_code != 200:
                     text = (await resp.aread()).decode("utf-8", "replace")
                     diagnostics = None
@@ -678,11 +748,15 @@ async def wb_chat(
     body: dict[str, Any],
     *,
     client: httpx.AsyncClient | None = None,
+    channel: str = "workbuddy",
 ) -> tuple[dict[str, Any], dict[str, int]]:
     text, think, usage, model = [], [], {}, body.get("model") or "auto"
     tool_calls: dict[int, dict[str, Any]] = {}
     finish_reason = None
-    async for piece in wb_stream(sec, body, client=client):
+    stream_kwargs: dict[str, Any] = {"client": client}
+    if channel != "workbuddy":
+        stream_kwargs["channel"] = channel
+    async for piece in wb_stream(sec, body, **stream_kwargs):
         for line in piece.decode("utf-8", "replace").splitlines():
             line = line.strip()
             if not line.startswith("data:"):
@@ -729,10 +803,14 @@ async def wb_chat(
     }, tokens
 
 
-def wb_quota(sec: dict[str, Any]) -> dict[str, Any]:
+def wb_quota(sec: dict[str, Any], *, channel: str = "workbuddy") -> dict[str, Any]:
     try:
         with _client() as client:
-            resp = client.post(WB_BASE + WB_RESOURCE, headers=_wb_billing_headers(sec), json={})
+            resp = client.post(
+                _wb_base(channel) + WB_RESOURCE,
+                headers=_wb_billing_headers(sec),
+                json={},
+            )
         if resp.status_code != 200:
             return {}
         doc = resp.json()
@@ -742,7 +820,11 @@ def wb_quota(sec: dict[str, Any]) -> dict[str, Any]:
     accs = data.get("Accounts") or []
     remaining = sum(float(a.get("CapacityRemain") or 0) for a in accs)
     total = sum(float(a.get("CapacitySize") or 0) for a in accs)
-    return {"remaining": round(remaining, 2), "total": round(total, 2), "unit": "workbuddy_credits"}
+    return {
+        "remaining": round(remaining, 2),
+        "total": round(total, 2),
+        "unit": _wb_quota_unit(channel),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1162,8 +1244,8 @@ async def chat(
         if channel in TRAE_FUNCTIONS:
             from . import trae_lane
             return await trae_lane.chat(channel, sec, body, client=http)
-        if channel == "workbuddy":
-            return await wb_chat(sec, body, client=http)
+        if channel in ("workbuddy", "workbuddy_intl"):
+            return await wb_chat(sec, body, client=http, channel=channel)
         if channel == "minimax":
             return await mm_chat(sec, body, client=http)
         if channel == "zhima":
@@ -1187,8 +1269,8 @@ def stream(
     if channel in TRAE_FUNCTIONS:
         from . import trae_lane
         return _guard_iter(channel, trae_lane.stream(channel, sec, body, client=http))
-    if channel == "workbuddy":
-        return _guard_iter(channel, wb_stream(sec, body, client=http))
+    if channel in ("workbuddy", "workbuddy_intl"):
+        return _guard_iter(channel, wb_stream(sec, body, client=http, channel=channel))
     if channel == "minimax":
         return _guard_iter(channel, mm_stream(sec, body, client=http))
     if channel == "zhima":
@@ -1197,8 +1279,8 @@ def stream(
 
 
 def quota(channel: str, sec: dict[str, Any]) -> dict[str, Any]:
-    if channel == "workbuddy":
-        return wb_quota(sec)
+    if channel in ("workbuddy", "workbuddy_intl"):
+        return wb_quota(sec, channel=channel)
     if channel == "minimax":
         return mm_quota(sec)
     if channel == "zhima":

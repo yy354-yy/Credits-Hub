@@ -87,7 +87,7 @@ def test_visible_account_counts(authed):
                 assert authed.get("/api/v1/balances", params={"account_id": row["id"]}).status_code == 404
 
 
-def test_intl_gateway_status_does_not_enable_routing(authed):
+def test_intl_gateway_status_stays_hidden_despite_routing(authed):
     from app.services import gateway
     db = authed.app.state.db
     password = "test-password-123"
@@ -100,8 +100,8 @@ def test_intl_gateway_status_does_not_enable_routing(authed):
     for name in ("international-owner", "other-owner"):
         login(authed, name, password)
         rows = authed.get("/api/v1/gateway/channels").json()["channels"]
-        # The international lane is not proxyable yet, so it must not be
-        # advertised by channel status at all.
+        # The international lane is routable in the gateway but remains hidden
+        # from channel status (WorkBuddy family is not proxyable per item 16).
         assert all(r["channel"] != "workbuddy_intl" for r in rows)
         assert all(r["platform_id"] not in {"workbuddy_intl", "workbuddy_cn"} for r in rows)
-    assert "workbuddy_intl" not in gateway.LANE_PLATFORM
+    assert "workbuddy_intl" in gateway.LANE_PLATFORM
