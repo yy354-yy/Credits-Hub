@@ -7,6 +7,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=HUB_ZHIMA_PROXY=http://172.17.0.1:7890
 ExecStart=/usr/bin/docker start -a ai-credits-hub
 ExecStop=/usr/bin/docker stop -t 30 ai-credits-hub
 Restart=on-failure
