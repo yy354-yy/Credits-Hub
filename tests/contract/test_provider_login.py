@@ -4,6 +4,7 @@ import json
 import time
 
 import httpx
+import pytest
 
 from app.adapters import live_dispatch, minimax_real, qoder_real
 from app.db import repositories as repo
@@ -616,6 +617,107 @@ def test_auth_sms_code_sends_via_zhima_lane(authed, monkeypatch):
         json={"platform_id": "workbuddy_cn", "phone": "13800001114"},
     )
     assert refused.status_code == 409, refused.text
+
+
+def test_send_sms_surfaces_upstream_business_error(monkeypatch):
+    """芝麻把业务失败包在 HTTP 200 里；必须透出上游 message，不能当发送成功。"""
+    from app.services import zhima_lane
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/agent/system/login/sms/code"
+        return httpx.Response(
+            200,
+            json={"code": 200, "data": None,
+                  "message": "短信发送失败：触发云通信流控限制,请稍后再试",
+                  "status": "error"},
+        )
+
+    monkeypatch.setattr(zhima_lane, "_client", lambda timeout=120.0, transport=None, **kwargs:
+                        httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(zhima_lane.ZhimaError) as exc:
+        zhima_lane.send_sms("13800001114")
+    assert exc.value.status == 502
+    assert "触发云通信流控限制" in exc.value.message
+
+
+# --------------------------------------------------------------------------- #
+# 浏览器 Token 登录：短信被风控收不到时的替代入口
+# --------------------------------------------------------------------------- #
+def _fake_jwt(claims: dict) -> str:
+    import base64 as _b64
+
+    def part(obj) -> str:
+        raw = _b64.urlsafe_b64encode(
+            json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        return raw
+
+    return f"{part({'alg': 'none'})}.{part(claims)}.sig"
+
+
+def test_zhima_browser_token_login_creates_account(authed, monkeypatch):
+    """粘贴有效 access token：校验通过即建号，uid/手机号取自 JWT claims。"""
+    import time
+
+    from app.services import zhima_lane
+
+    token = _fake_jwt({"loginName": "13800001114", "nickname": "测试号",
+                       "exp": int(time.time()) + 3600})
+    monkeypatch.setattr(
+        zhima_lane, "verify_token", lambda access_token: ["deepseek-v4.1-flash"]
+    )
+    response = authed.post(
+        "/api/v1/zhima/token",
+        headers=_headers(authed),
+        json={"token": f"Bearer {token}"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["label"] == "138****1114"
+    assert body["auth_status"] == "VALID"
+    assert body["models"] == 1
+    assert body["has_refresh_token"] is False
+    assert body["expires_at"] == int(time.time()) + 3600
+
+    accounts = authed.get(
+        "/api/v1/accounts", headers=_headers(authed)
+    ).json()
+    zhima = [a for a in accounts["items"] if a["platform_id"] == "zhima_cn"]
+    assert any(a["id"] == body["account_id"] for a in zhima)
+
+
+def test_zhima_browser_token_login_rejects_invalid_token(authed, monkeypatch):
+    """上游 401：透传为 401，提示重新复制，不建账号。"""
+    from app.services import zhima_lane
+
+    def deny(access_token: str):
+        raise zhima_lane.ZhimaError(
+            401, "Token 无效或已过期，请重新从芝麻网页版复制", kind="auth"
+        )
+
+    monkeypatch.setattr(zhima_lane, "verify_token", deny)
+    response = authed.post(
+        "/api/v1/zhima/token",
+        headers=_headers(authed),
+        json={"token": _fake_jwt({"loginName": "13800001114"})},
+    )
+    assert response.status_code == 401, response.text
+    assert "重新从芝麻网页版复制" in response.json()["message"]
+
+
+def test_send_sms_accepts_code_zero_success(monkeypatch):
+    """短信接口常见 code=0；成功码不能被当成服务不可用。"""
+    from app.services import zhima_lane
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"captchaId": "cid-1"}, "message": "成功"},
+        )
+
+    monkeypatch.setattr(zhima_lane, "_client", lambda timeout=120.0, transport=None, **kwargs:
+                        httpx.Client(transport=httpx.MockTransport(handler)))
+    assert zhima_lane.send_sms("13800001114") == "cid-1"
 
 
 # --------------------------------------------------------------------------- #

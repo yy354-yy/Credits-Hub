@@ -101,6 +101,13 @@ describe('错误解释', () => {
     expect(describeError({ code: 'JOB_ALREADY_SENT' })).toContain('无法取消')
   })
 
+  it('芝麻发码断连时提示结果未知，不回显异常', () => {
+    const message = "发送验证码失败：RemoteProtocolError('Server disconnected without sending a response.')"
+    const text = describeError({ code: 'UPSTREAM', status: 502, message })
+    expect(text).toContain('未确认验证码是否发送')
+    expect(text).not.toContain('RemoteProtocolError')
+  })
+
   it('429/5xx 有独立提示', () => {
     expect(describeError({ status: 429 })).toContain('频繁')
     expect(describeError({ status: 500 })).toContain('服务暂时不可用')

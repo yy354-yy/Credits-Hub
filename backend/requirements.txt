@@ -6,4 +6,10 @@ pydantic==2.14.4
 argon2-cffi==25.1.0
 cryptography==50.0.2
 httpx==0.29.0
+# 芝麻通道伪装：同步请求走 curl_cffi（Chrome TLS/JA3 指纹 + HTTP/2），
+# 异步 httpx 走 h2；br/zstd 压缩声明需要下面两个解码库。
+h2==4.4.1
+brotli==1.2.1
+zstandard==0.26.0
+curl_cffi==0.17.1
 APScheduler==3.10.4

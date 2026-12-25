@@ -452,7 +452,9 @@ def build_async_client(settings=None) -> httpx.AsyncClient:
         limits=httpx.Limits(
             max_connections=max_connections,
             max_keepalive_connections=max_keepalive,
-            keepalive_expiry=30.0,
+            # 首字延迟：保活连接 5 分钟内复用，聊天间隔小于 5 分钟不再付
+            # TCP+TLS 握手成本（默认 30 秒会让绝大多数闲歇后的请求重握手）。
+            keepalive_expiry=300.0,
         ),
         trust_env=False,
     )

@@ -369,6 +369,11 @@ export function describeError(error: unknown): string {
     const detail = cleanValidationMessage(err.message)
     return detail ? `输入校验未通过：${detail}` : '输入校验未通过，请检查必填项与格式'
   }
+  if (code === 'UPSTREAM' && err.status === 502 && typeof err.message === 'string' &&
+      err.message.startsWith('发送验证码失败：RemoteProtocolError') &&
+      err.message.includes('Server disconnected without sending a response')) {
+    return '芝麻连接中断，未确认验证码是否发送。请先检查短信，避免重复发送。'
+  }
   if (code && ERROR_MESSAGES[code]) return ERROR_MESSAGES[code]
   if (err.status === 422) {
     const detail = cleanValidationMessage(err.message)

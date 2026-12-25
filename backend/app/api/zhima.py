@@ -13,13 +13,17 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
+from ..services import provider_login, zhima_password
 
 from ..core.errors import ApiError
 from ..core.ids import new_account_id
 from ..db import repositories as repo
 from ..services import credentials, zhima_lane
-from .deps import AuthContext, get_cipher, get_db, require_csrf, require_session
+from .deps import AuthContext, LoginRateLimiter, get_cipher, get_db, require_csrf, require_session
+
+_password_limits = LoginRateLimiter(limit=20)
+_sms_limits = LoginRateLimiter(limit=1)
 
 router = APIRouter(prefix="/zhima", tags=["zhima"])
 
@@ -36,6 +40,11 @@ class LoginBody(BaseModel):
     captcha_id: str | None = Field(default=None, max_length=120)
 
 
+class TokenBody(BaseModel):
+    token: str = Field(min_length=20, max_length=4096)
+    refresh_token: str | None = Field(default=None, max_length=4096)
+
+
 def _unique_label(conn, label: str) -> str:
     base = (label or "zhima")[:40]
     candidate = base
@@ -48,6 +57,137 @@ def _unique_label(conn, label: str) -> str:
 
 def _mask(phone: str) -> str:
     return f"{phone[:3]}****{phone[-4:]}" if len(phone) == 11 else phone
+
+
+def _clean_token(value: str | None) -> str:
+    """去掉首尾空白和可选的 ``Bearer `` 前缀；粘贴时常见。"""
+    text = (value or "").strip()
+    if text.lower().startswith("bearer "):
+        text = text[7:].strip()
+    return text
+
+
+def _upsert_zhima_account(db, cipher, auth: AuthContext, record: dict[str, Any],
+                          label: str) -> str:
+    """建/更新 zhima_cn 账号并加密落凭据；SMS 与浏览器 Token 登录共用。"""
+    owner_user_id = None if auth.is_admin else int(auth.user_id or 0) or None
+    with db.write() as conn:
+        # 只复用自己（管理员：共享池）的同 label 账号；不要因为尾号相同就
+        # 把别人的私有账号改绑成自己的（或覆盖别人的凭据）。
+        if auth.is_admin:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND label=? "
+                "AND owner_user_id IS NULL",
+                (PLATFORM_ID, label),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE platform_id=? AND label=? "
+                "AND owner_user_id=?",
+                (PLATFORM_ID, label, owner_user_id),
+            ).fetchone()
+        account = dict(row) if row is not None else None
+        if account is None:
+            account_id = new_account_id()
+            repo.create_account(
+                conn,
+                account_id=account_id,
+                platform_id=PLATFORM_ID,
+                label=_unique_label(conn, label),
+                auth_status="VALID",
+                enabled=False,
+                eligibility="UNKNOWN",
+                owner_user_id=owner_user_id,
+            )
+            repo.update_account(conn, account_id, live_enabled=0)
+            account = repo.get_account(conn, account_id)
+        else:
+            account_id = account["id"]
+        if account is None:
+            raise ApiError("CONFLICT", "无法创建芝麻账号", 409)
+        credentials.store_cli_auth(conn, cipher, account=account, record=record)
+        repo.update_account(conn, account_id, auth_status="VALID")
+        return account_id
+
+
+class PasswordBody(BaseModel):
+    name: str = Field(min_length=1, max_length=128, pattern=r'\S')
+    password: SecretStr = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=16, pattern=r'\S')
+    code_id: str = Field(min_length=1, max_length=120)
+    account_id: str | None = Field(default=None, max_length=80)
+
+
+class ResetPhone(BaseModel):
+    phone: str = Field(pattern=r'^1[0-9]{10}$')
+
+
+class ResetBody(ResetPhone):
+    sms_id: str = Field(min_length=1, max_length=120)
+    sms_code: str = Field(pattern=r'^[0-9]{4,12}$')
+    password: SecretStr = Field(min_length=6, max_length=24)
+
+
+def _secure_session(request: Request, auth: AuthContext = Depends(require_csrf)):
+    # 运营方确认：本部署走 HTTP 公网（62.234.154.114:8898），不再做 HTTPS 强制；
+    # 这里只保留每用户的频率限制。
+    limiter = _sms_limits if request.url.path.endswith('/reset/sms') else _password_limits
+    allowed, retry = limiter.hit(auth.username)
+    if not allowed:
+        raise ApiError('RATE_LIMITED', f'请在 {retry} 秒后重试', 429, headers={'Retry-After': str(retry)})
+    return auth
+
+
+def _password_request(fn, *args):
+    try:
+        return fn(*args)
+    except zhima_lane.ZhimaError as exc:
+        error = 'ZHIMA_RESET_REQUIRED' if exc.kind == 'reset' else 'ZHIMA_PASSWORD'
+        raise ApiError(error, exc.message, 409 if exc.status == 401 else exc.status) from None
+
+
+@router.post('/password/captcha')
+def password_captcha(auth: AuthContext = Depends(_secure_session)):
+    return _password_request(zhima_password.captcha)
+
+
+@router.post('/password/reset/sms')
+def reset_sms(body: ResetPhone, auth: AuthContext = Depends(_secure_session)):
+    return _password_request(zhima_password.send_reset, body.phone)
+
+
+@router.post('/password/reset')
+def reset_password(body: ResetBody, auth: AuthContext = Depends(_secure_session)):
+    return _password_request(zhima_password.reset, body.phone, body.sms_id,
+                             body.sms_code, body.password.get_secret_value())
+
+
+@router.post('/password/login')
+def password_login(request: Request, body: PasswordBody, auth: AuthContext = Depends(_secure_session)):
+    db = get_db(request)
+    owner = None if auth.is_admin else auth.user_id
+    if body.account_id is not None:
+        with db.read() as conn:
+            target = repo.get_account(conn, body.account_id)
+        if (not target or target['platform_id'] != PLATFORM_ID or target.get('archived_at')
+                or target.get('owner_user_id') != owner):
+            raise ApiError('NOT_FOUND', '芝麻账号不存在', 404)
+    record, reminder = _password_request(zhima_password.login, body.name.strip(),
+        body.password.get_secret_value(), body.code.strip(), body.code_id)
+    uid = record['uid']
+    label = _mask(uid) if uid.isdigit() and len(uid) == 11 else '芝麻账号'
+    try:
+        account = provider_login._bind_account(
+            db, get_cipher(request), platform_id=PLATFORM_ID, uid=uid, nickname=label,
+            record=record, bound_account_id=body.account_id, owner_user_id=owner,
+            local_time='08:00', fallback_time='09:00', window_start='07:00',
+        )
+    except provider_login._BindError as exc:
+        raise ApiError('ZHIMA_PASSWORD', exc.reason, 409) from None
+    with db.write() as conn:
+        repo.audit(conn, 'zhima.password.login', account['id'], '芝麻密码登录成功', actor=auth.username)
+    return {'account_id': account['id'], 'label': account['label'], 'auth_status': 'VALID',
+            'reminder': reminder}
 
 
 @router.post("/sms")
@@ -72,47 +212,58 @@ def login(request: Request, body: LoginBody, auth: AuthContext = Depends(require
         raise ApiError("UPSTREAM", exc.message, exc.status if exc.status >= 400 else 502) from exc
 
     mask = _mask(phone)
-    owner_user_id = None if auth.is_admin else int(auth.user_id or 0) or None
+    account_id = _upsert_zhima_account(db, cipher, auth, record, mask)
     with db.write() as conn:
-        # 只复用自己（管理员：共享池）的同 mask 账号；不要因为尾号相同就
-        # 把别人的私有账号改绑成自己的（或覆盖别人的凭据）。
-        if auth.is_admin:
-            row = conn.execute(
-                "SELECT * FROM accounts WHERE platform_id=? AND label=? "
-                "AND owner_user_id IS NULL",
-                (PLATFORM_ID, mask),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM accounts WHERE platform_id=? AND label=? "
-                "AND owner_user_id=?",
-                (PLATFORM_ID, mask, owner_user_id),
-            ).fetchone()
-        account = dict(row) if row is not None else None
-        if account is None:
-            account_id = new_account_id()
-            repo.create_account(
-                conn,
-                account_id=account_id,
-                platform_id=PLATFORM_ID,
-                label=_unique_label(conn, mask),
-                auth_status="VALID",
-                enabled=False,
-                eligibility="UNKNOWN",
-                owner_user_id=owner_user_id,
-            )
-            repo.update_account(conn, account_id, live_enabled=0)
-            account = repo.get_account(conn, account_id)
-        else:
-            account_id = account["id"]
-        if account is None:
-            raise ApiError("CONFLICT", "无法创建芝麻账号", 409)
-        credentials.store_cli_auth(conn, cipher, account=account, record=record)
-        repo.update_account(conn, account_id, auth_status="VALID")
         repo.audit(conn, "zhima.login", account_id,
                    f"手机号 {mask} 短信登录成功；不记录 token", actor=auth.username)
 
     return {"account_id": account_id, "label": mask, "auth_status": "VALID"}
+
+
+@router.post("/token")
+def login_with_token(request: Request, body: TokenBody,
+                     auth: AuthContext = Depends(require_csrf)):
+    """浏览器 Token 登录：短信被风控收不到时的替代入口。
+
+    用户在自己浏览器里登录芝麻网页版，从开发者工具复制 ``Authorization``
+    请求头里的 access token 粘贴过来；后端真实请求一次上游校验有效性，
+    有效则像短信登录一样建 ``zhima_cn`` 账号并加密落凭据。
+    """
+    db = get_db(request)
+    cipher = get_cipher(request)
+    token = _clean_token(body.token)
+    refresh = _clean_token(body.refresh_token) or None
+    try:
+        names = zhima_lane.verify_token(token)
+    except zhima_lane.ZhimaError as exc:
+        raise ApiError("UPSTREAM", exc.message, exc.status if exc.status >= 400 else 502) from exc
+    meta = zhima_lane.token_meta(token)
+    uid = str(meta.get("uid") or "browser")
+    nickname = meta.get("nickname") or uid
+    label = _mask(uid) if len(uid) == 11 and uid.isdigit() else str(nickname or "浏览器Token")[:40]
+    record = {
+        "access_token": token,
+        "refresh_token": refresh,
+        "uid": uid,
+        "nickname": nickname,
+        "domain": zhima_lane.HOST,
+        "kind": "TOKEN",
+        "expires_at": meta.get("expires_at"),
+    }
+    account_id = _upsert_zhima_account(db, cipher, auth, record, label)
+    with db.write() as conn:
+        repo.audit(conn, "zhima.token.login", account_id,
+                   f"浏览器 Token 登录成功（{label}），校验到 {len(names)} 个模型；不记录 token",
+                   actor=auth.username)
+
+    return {
+        "account_id": account_id,
+        "label": label,
+        "auth_status": "VALID",
+        "expires_at": meta.get("expires_at"),
+        "models": len(names),
+        "has_refresh_token": bool(refresh),
+    }
 
 
 @router.post("/accounts/{account_id}/refresh")
@@ -130,7 +281,12 @@ def refresh_account(request: Request, account_id: str,
         record = credentials.load_cli_auth(conn, cipher, account)
     if not record:
         raise ApiError("NO_ACCOUNT", "该账号没有可用凭据，请重新用手机号登录", 409)
-    fresh = zhima_lane.refresh(record)
+    try:
+        fresh = zhima_lane.refresh(record)
+    except zhima_lane.ZhimaError as exc:
+        if exc.kind == "transient":
+            raise ApiError("UPSTREAM", exc.message, exc.status if exc.status >= 500 else 503) from exc
+        fresh = None
     if not fresh:
         raise ApiError("AUTH_REQUIRED", "续期失败，请重新用手机号登录", 401)
     with db.write() as conn:

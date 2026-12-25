@@ -15,6 +15,10 @@ BASE_TMP.mkdir(parents=True, exist_ok=True)
 
 STALE_CASE_SECONDS = 3600
 
+# 芝麻伪装层：测试关闭页面预热（不碰网络），同步传输强制 httpx（MockTransport 语义）。
+os.environ.setdefault("HUB_ZHIMA_WARMUP", "0")
+os.environ.setdefault("HUB_ZHIMA_HTTP", "httpx")
+
 
 def _remove_tree(path: Path) -> None:
     """Best-effort delete; retries briefly on a transient Windows file lock."""

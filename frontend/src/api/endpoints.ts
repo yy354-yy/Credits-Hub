@@ -50,6 +50,7 @@ import type {
   UserRole,
   ZhimaLoginResult,
   ZhimaSmsResult,
+  ZhimaTokenLoginResult,
   ZmStats,
 } from './types'
 
@@ -405,6 +406,18 @@ export const putCheckinConfig = (body: CheckinConfigUpdate) =>
 /* 芝麻通道：手机号 + 短信验证码                                                   */
 /* --------------------------------------------------------------------------- */
 
+const passwordPost = <T>(path: string, body: object = {}) =>
+  request<T>(`/zhima/password/${path}`, { method: 'POST', body })
+
+export const zhimaCaptcha = () => passwordPost<{ image: string; code_id: string }>('captcha')
+export const zhimaPasswordLogin = (body: {
+  name: string; password: string; code: string; code_id: string; account_id?: string
+}) => passwordPost<ZhimaLoginResult & { reminder: boolean }>('login', body)
+export const zhimaResetSms = (phone: string) => passwordPost<{ sms_id: string }>('reset/sms', { phone })
+export const zhimaResetPassword = (body: {
+  phone: string; password: string; sms_code: string; sms_id: string
+}) => passwordPost<{ reset: boolean }>('reset', body)
+
 export const sendZhimaSms = (phone: string) =>
   request<ZhimaSmsResult>('/zhima/sms', { method: 'POST', body: { phone } })
 
@@ -422,6 +435,16 @@ export const loginZhima = (phone: string, code: string, captchaId?: string | nul
   request<ZhimaLoginResult>('/zhima/login', {
     method: 'POST',
     body: { phone, code, ...(captchaId ? { captcha_id: captchaId } : {}) },
+  })
+
+/**
+ * 浏览器 Token 登录（POST /zhima/token）：短信被风控收不到时，
+ * 用芝麻网页版登录后从开发者工具复制的 access token 直接建号。
+ */
+export const loginZhimaToken = (token: string, refreshToken?: string | null) =>
+  request<ZhimaTokenLoginResult>('/zhima/token', {
+    method: 'POST',
+    body: { token, ...(refreshToken ? { refresh_token: refreshToken } : {}) },
   })
 
 export const refreshZhima = (accountId: string) =>

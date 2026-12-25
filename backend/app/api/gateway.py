@@ -24,7 +24,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..core.errors import ApiError
-from ..services import credentials
+from ..services import credentials, zhima_lane
 from ..services import gateway as lanes
 from ..services import users as users_service
 from .deps import get_cipher, get_db
@@ -511,9 +511,19 @@ def _retry_secret(secret: dict[str, Any], fresh: dict[str, Any]) -> dict[str, An
 async def _refresh_zhima_or_raise(
     db, cipher, account, exc: "lanes.LaneError", *, client
 ) -> dict[str, Any]:
-    fresh = await lanes.arefresh_zhima_account(
-        db, cipher, account, client=client
-    )
+    try:
+        fresh = await lanes.arefresh_zhima_account(
+            db, cipher, account, client=client
+        )
+    except zhima_lane.ZhimaError as refresh_exc:
+        if refresh_exc.kind == "transient":
+            raise lanes.LaneError(
+                503,
+                refresh_exc.message,
+                code="UPSTREAM",
+                retryable=True,
+            ) from refresh_exc
+        fresh = None
     if not fresh or not fresh.get("access_token"):
         raise lanes.LaneError(401, ZHIMA_REAUTH_MESSAGE, code="AUTH_REQUIRED") from exc
     return fresh

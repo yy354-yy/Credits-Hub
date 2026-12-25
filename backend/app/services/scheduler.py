@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import sqlite3
 import threading
 import time
@@ -356,7 +357,8 @@ class HubScheduler:
             scheduler.add_job(self.outbox_scan, "interval", seconds=30, id="outbox_scan",
                               max_instances=1, coalesce=True)
             scheduler.add_job(self.auth_scan, "interval", seconds=1800, id="auth_scan",
-                              max_instances=1, coalesce=True)
+                              max_instances=1, coalesce=True,
+                              jitter=600)  # 去规律化：扫描时刻 ±10 分钟随机
             scheduler.add_job(self.session_scan, "interval", seconds=2, id="session_scan",
                               max_instances=1, coalesce=True)
             scheduler.add_job(self.retention_scan, "interval", hours=24, id="retention_scan",
@@ -386,7 +388,9 @@ class HubScheduler:
             except Exception:  # noqa: BLE001 - keep the loop alive, log safely
                 logger.exception("scheduler loop error")
             try:
-                await asyncio.sleep(interval)
+                # 去规律化：长周期任务加随机抖动，避免整点式机器人节奏。
+                extra = random.uniform(0, 300) if interval >= 600 else 0.0
+                await asyncio.sleep(interval + extra)
             except asyncio.CancelledError:
                 return
 

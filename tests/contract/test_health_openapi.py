@@ -66,6 +66,11 @@ EXPECTED_PATHS = {
     "/api/v1/gateway/channel-status",
     "/api/v1/gateway/me",
     # 芝麻通道：手机号 + 短信验证码登录
+    "/api/v1/zhima/token",
+    "/api/v1/zhima/password/captcha",
+    "/api/v1/zhima/password/login",
+    "/api/v1/zhima/password/reset/sms",
+    "/api/v1/zhima/password/reset",
     "/api/v1/zhima/sms",
     "/api/v1/zhima/login",
     "/api/v1/zhima/models",

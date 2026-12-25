@@ -8,8 +8,10 @@ delete the credential: 401/403/12153 mark the account EXPIRED and enqueue one
 
 ``zhima_cn`` (SMS login, CLI_AUTH) uses the same 24h window and scheduler pass:
 it calls ``zhima_lane.refresh`` and persists the rotated tokens through
-``credentials.save_cli_tokens``. A failed refresh marks the account EXPIRED with
-a Chinese re-login reason and the existing notification outbox.
+``credentials.save_cli_tokens``. Only a definitive rejection (401/403 or a
+business error saying the refreshToken is invalid) marks the account EXPIRED;
+connection errors, timeouts, 429/5xx and malformed responses keep the original
+credential and defer with exponential backoff.
 
 Token material never reaches a log, audit row, notification or API response.
 """
@@ -96,6 +98,33 @@ def _expire_zhima(db: Database, settings, account: dict, reason: str) -> None:
     _remind(db, settings, account, reason)
 
 
+def _defer_zhima_refresh(
+    db: Database,
+    account: dict,
+    auth: dict,
+    reason: str,
+    moment: int,
+) -> int:
+    """Transient refresh failure: keep credentials/status, schedule retry."""
+    with db.read() as conn:
+        attempts, _ = _retry_state(conn, account["id"])
+    attempts += 1
+    delay = min(BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)), BACKOFF_MAX_SECONDS)
+    with db.write() as conn:
+        repo.set_setting(
+            conn,
+            _backoff_key(account["id"]),
+            {"attempts": attempts, "next_at": moment + delay},
+        )
+    logger.warning(
+        "zhima token refresh deferred uid=%s reason=%s backoff=%s",
+        mask_uid(auth.get("uid")),
+        reason,
+        delay,
+    )
+    return delay
+
+
 def _persist_zhima_refresh(
     db: Database,
     cipher,
@@ -157,7 +186,13 @@ def _refresh_zhima(
             )
         return False
 
-    fresh = zhima_lane.refresh(auth, transport=transport)
+    try:
+        fresh = zhima_lane.refresh(auth, transport=transport)
+    except zhima_lane.ZhimaError as exc:
+        if exc.kind == "transient":
+            _defer_zhima_refresh(db, account, auth, exc.message, moment)
+            return False
+        fresh = None
     if not fresh or not fresh.get("access_token"):
         with db.write() as conn:
             repo.delete_setting(conn, _backoff_key(account["id"]))
@@ -197,7 +232,17 @@ def refresh_account(
             reason = "缺少 refreshToken，请重新用手机号登录"
             _expire_zhima(db, settings, account, reason)
             return workbuddy_real.RefreshResult("AUTH_REQUIRED", None, reason)
-        fresh = zhima_lane.refresh(auth, transport=transport)
+        try:
+            fresh = zhima_lane.refresh(auth, transport=transport)
+        except zhima_lane.ZhimaError as exc:
+            if exc.kind == "transient":
+                delay = _defer_zhima_refresh(
+                    db, account, auth, exc.message, now_ts()
+                )
+                return workbuddy_real.RefreshResult(
+                    "RETRY_WAIT", exc.status, exc.message, delay
+                )
+            fresh = None
         if not fresh or not fresh.get("access_token"):
             reason = "芝麻登录态续期失败，请重新用手机号登录"
             _expire_zhima(db, settings, account, reason)

@@ -1,4 +1,4 @@
-r"""Update the server at 62.234.114.23:8898 with the current local code.
+r"""Update the server at 62.234.154.114:8898 with the current local code.
 
 Run from the project root:
     python scripts\deploy_server.py
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import paramiko
 
-HOST = os.environ.get("HUB_SSH_HOST", "62.234.114.23")
+HOST = os.environ.get("HUB_SSH_HOST", "62.234.154.114")
 PORT = int(os.environ.get("HUB_SSH_PORT", "22"))
 USER = os.environ.get("HUB_SSH_USER", "root")
 REMOTE = "/opt/ai-credits-hub"

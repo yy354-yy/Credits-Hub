@@ -758,6 +758,16 @@ export interface ZhimaLoginResult {
   auth_status: string
 }
 
+/** 芝麻浏览器 Token 登录结果（POST /zhima/token）。 */
+export interface ZhimaTokenLoginResult {
+  account_id: string
+  label: string
+  auth_status: string
+  expires_at: number | null
+  models: number
+  has_refresh_token: boolean
+}
+
 /** 通用短信验证码结果（POST /auth/sms/code），手机号已脱敏。 */
 export interface SmsCodeResult {
   sent: boolean

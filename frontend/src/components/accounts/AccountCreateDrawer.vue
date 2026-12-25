@@ -8,6 +8,7 @@ import DeviceCodeBox from '@/components/accounts/DeviceCodeBox.vue'
 import PatInput from '@/components/accounts/PatInput.vue'
 import ImportInput from '@/components/accounts/ImportInput.vue'
 import SmsCodeInput from '@/components/accounts/SmsCodeInput.vue'
+import ZhimaPassword from '@/components/accounts/ZhimaPassword.vue'
 import { useAccountsStore } from '@/stores/accounts'
 import { usePlatformsStore } from '@/stores/platforms'
 import { useUiStore } from '@/stores/ui'
@@ -16,6 +17,7 @@ import {
   createAuthSession,
   getAuthSession,
   loginAccount as loginAccountSession,
+  loginZhimaToken,
   patchAccount,
   sendSmsCode,
 } from '@/api/endpoints'
@@ -323,10 +325,20 @@ const authIcon = computed(() => {
 })
 const balanceSupported = computed(() => platform.value?.capabilities.includes('BALANCE_READ') === true)
 
+const zhimaMode = ref<'sms' | 'password'>('sms')
+const passwordMode = computed(() => platformId.value === 'zhima_cn' && effectiveMethod.value === 'SMS' && zhimaMode.value === 'password')
+watch(zhimaMode, () => { error.value = null; authError.value = null })
+async function passwordSuccess(id: string, label: string, reminder: boolean) {
+  step.value = 'authorize'
+  if (reminder) ui.notify('success', '芝麻登录成功，请到芝麻官网查看账号提醒。')
+  await finishAuthorized({ account: { id, label, masked_uid: null } })
+}
+
 let providerRevision = 0
 function clearProviderInputs() {
   traeMode.value = 'web'
   providerRevision++
+  zhimaMode.value = 'sms'
   error.value = null
   patToken.value = ''
   importText.value = ''
@@ -434,6 +446,41 @@ function markExpired(message = expiredNote.value) {
   authMessage.value = message
   authError.value = null
   stopPolling()
+}
+
+/** 芝麻浏览器 Token 登录：短信被风控收不到时的替代入口。 */
+const tokenLoginOpen = ref(false)
+const zhimaToken = ref('')
+const zhimaRefreshToken = ref('')
+const tokenSubmitting = ref(false)
+
+function toggleTokenLogin() {
+  tokenLoginOpen.value = !tokenLoginOpen.value
+}
+
+async function submitZhimaToken() {
+  const token = zhimaToken.value.trim()
+  if (!token || tokenSubmitting.value) return
+  tokenSubmitting.value = true
+  error.value = null
+  authError.value = null
+  try {
+    const result = await loginZhimaToken(token, zhimaRefreshToken.value.trim() || null)
+    stopPolling()
+    authPhase.value = 'active'
+    authMessage.value = `Token 有效（${result.models} 个模型），账号 ${result.label} 已就绪。`
+    await accounts.load(true)
+    await accounts.loadStatuses(true)
+    await platformsStore.load(true)
+    ui.notify('success', `登录成功：${result.label}`)
+    emit('authorized', result.account_id)
+    if (closeTimer) window.clearTimeout(closeTimer)
+    closeTimer = window.setTimeout(() => emit('close'), 1500)
+  } catch (err) {
+    error.value = describeError(err)
+  } finally {
+    tokenSubmitting.value = false
+  }
 }
 
 function scheduleExpiry() {
@@ -961,7 +1008,7 @@ async function pollSession(id: string, signal: AbortSignal) {
   }
 }
 
-async function finishAuthorized(next: AuthSession | AuthSessionStart) {
+async function finishAuthorized(next: Pick<AuthSessionStart, 'account'>) {
   clearExpiryTimer()
   clearCountdown()
   countdownSeconds.value = null
@@ -1137,6 +1184,13 @@ async function copyAuthUrl() {
                     <span><strong>{{ label }}</strong></span>
                   </label>
                 </template>
+                <template v-else-if="platformId === 'zhima_cn' && effectiveMethod === 'SMS'">
+                  <label v-for="(title, mode) in { sms: '短信验证码', password: '账号密码' }" :key="mode"
+                    class="auth-method__option" :class="{ 'is-selected': zhimaMode === mode }">
+                    <input v-model="zhimaMode" type="radio" name="zhima-method" :value="mode" :disabled="submittingAuth || smsSending || tokenSubmitting" />
+                    <span><strong>{{ title }}</strong></span>
+                  </label>
+                </template>
                 <template v-else-if="platform && methodOptions.length > 0">
                   <label
                     v-for="item in methodOptions"
@@ -1156,7 +1210,7 @@ async function copyAuthUrl() {
                 </p>
                 <p v-if="platformId === 'workbuddy_intl'" class="small muted method-hint">扫码或打开 workbuddy.ai，用国际站账号授权。绑定后可签到和查询余额。</p>
                 <p v-else-if="routerMode" class="small muted method-hint">前往 OpenRouter 授权创建密钥。这里只查询密钥限额，未设限额时不显示数字。</p>
-                <p v-else-if="methodMeta && !apiKeyMode && platformId !== 'trae_cn'" class="small muted method-hint">{{ methodMeta.hint }}</p>
+                <p v-else-if="methodMeta && !passwordMode && !apiKeyMode && platformId !== 'trae_cn'" class="small muted method-hint">{{ methodMeta.hint }}</p>
               </fieldset>
 
               <PatInput
@@ -1244,8 +1298,9 @@ async function copyAuthUrl() {
 
 
 
+              <ZhimaPassword v-if="passwordMode && props.open" :account-id="loginTarget?.id" @success="passwordSuccess" />
               <SmsCodeInput
-                v-if="platform && effectiveMethod === 'SMS'"
+                v-else-if="platform && effectiveMethod === 'SMS'"
                 v-model:phone="smsPhone"
                 v-model:code="smsCode"
                 :disabled="submittingAuth"
@@ -1255,6 +1310,56 @@ async function copyAuthUrl() {
                 :cooldown="smsCooldown"
                 @send="sendSmsCodeNow"
               />
+
+              <div
+                v-if="platform && effectiveMethod === 'SMS' && platformId === 'zhima_cn' && !passwordMode"
+                class="field"
+              >
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  :disabled="submittingAuth"
+                  @click="toggleTokenLogin"
+                >
+                  <AppIcon :name="tokenLoginOpen ? 'chevron-up' : 'chevron-down'" :size="14" />
+                  {{ tokenLoginOpen ? '收起浏览器 Token 登录' : '验证码收不到？改用浏览器 Token 登录' }}
+                </button>
+                <template v-if="tokenLoginOpen">
+                  <label class="field-label" for="zhima-browser-token">浏览器 access token</label>
+                  <textarea
+                    id="zhima-browser-token"
+                    v-model="zhimaToken"
+                    class="input"
+                    rows="4"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="粘贴 Authorization: Bearer 后面的那串内容"
+                  ></textarea>
+                  <label class="field-label" for="zhima-browser-refresh">refresh token（可选）</label>
+                  <input
+                    id="zhima-browser-refresh"
+                    v-model="zhimaRefreshToken"
+                    class="input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="可留空；没有它过期后需要重新复制"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    :disabled="tokenSubmitting || !zhimaToken.trim()"
+                    @click="submitZhimaToken"
+                  >
+                    {{ tokenSubmitting ? '正在向上游校验…' : '校验并创建账号' }}
+                  </button>
+                  <span class="field-hint">
+                    浏览器登录芝麻网页版后按 F12 →「网络」，随便发一条消息，点开任意请求，
+                    复制请求头 Authorization: Bearer 后面的内容粘贴到上面。填了 refresh
+                    token 过期后可自动续期；没有则到期后需要重新复制。token 只提交给本站后端加密保存。
+                  </span>
+                </template>
+              </div>
 
 
 
@@ -1391,7 +1496,7 @@ async function copyAuthUrl() {
                 <p v-if="authError" class="small text--danger">{{ authError }}</p>
               </div>
           </footer>
-          <footer v-else-if="platform || step !== 'form'" class="drawer__foot">
+          <footer v-else-if="(platform && !passwordMode) || step !== 'form'" class="drawer__foot">
             <template v-if="step === 'form'">
 
               <div class="drawer__foot-actions">

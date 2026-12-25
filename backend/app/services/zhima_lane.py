@@ -16,7 +16,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import importlib.util
 import json
+import os
+import random
 import re
 import threading
 import time
@@ -25,11 +28,51 @@ from typing import Any, AsyncIterator, Iterator
 
 import httpx
 
+from . import zhima_http
+
 BASE = "https://zhima.taiji.com.cn/agent"
 HOST = "zhima.taiji.com.cn"
 PLATFORM_ID = "zhima_cn"
 APPCODE = "hetu"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) zhima-gateway/1.0"
+# 官网客户端伪装：真浏览器走 HTTP/2（上游 ALPN 实测支持 h2），
+# 压缩声明带 br/zstd（httpx 装了对应解码库才声明，避免解不开）。
+_HTTP2 = importlib.util.find_spec("h2") is not None
+_ENC_PARTS = ["gzip", "deflate"]
+if importlib.util.find_spec("brotli") or importlib.util.find_spec("brotlicffi"):
+    _ENC_PARTS.append("br")
+if importlib.util.find_spec("zstandard"):
+    _ENC_PARTS.append("zstd")
+ACCEPT_ENCODING = ", ".join(_ENC_PARTS)
+# 每账号固定指纹：真实世界里 N 个用户 = N 台不同电脑，全部同指纹会被
+# 「设备聚类」识别成养号农场。sec-ch-ua 必须和 UA 大版本严格配套，
+# 同步请求的 TLS impersonate 目标也用它（curl_cffi），保证 JA3 一致。
+_FINGERPRINTS = (
+    {
+        "impersonate": "chrome131",
+        "ua": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "sec_ch_ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    },
+    {
+        "impersonate": "chrome124",
+        "ua": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "sec_ch_ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    },
+    {
+        "impersonate": "chrome120",
+        "ua": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "sec_ch_ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
+    },
+)
+UA = _FINGERPRINTS[0]["ua"]
 CHAT_ENDPOINTS = ["/copilot/v1/chat/completions"]
 MODELS_ENDPOINTS = ["/copilot/providers/models/all", "/models?modelType=llm"]
 REFRESH_ENDPOINTS = ["/system/login/token/refresh", "/exchange/token"]
@@ -38,7 +81,8 @@ SMS_TEMPLATE_LOGIN = "smsLogin"
 
 _ALIAS_LOCK = threading.Lock()
 _ALIAS: dict[str, Any] = {"map": {}, "ts": 0.0}
-_ALIAS_TTL = 60.0
+_ALIAS_TTL = 600.0
+_ALIAS_REFRESHING: set[int] = set()
 
 
 class ZhimaError(Exception):
@@ -51,25 +95,281 @@ class ZhimaError(Exception):
         self.kind = kind
 
 
+def _proxy_pool() -> list[str]:
+    """解析 ``HUB_ZHIMA_PROXY``：支持逗号/空白分隔的多个代理，构成出口池。"""
+    raw = (os.environ.get("HUB_ZHIMA_PROXY") or "").strip()
+    if not raw:
+        return []
+    return [p.strip() for p in re.split(r"[,\s]+", raw) if p.strip()]
+
+
+def _proxy() -> str | None:
+    """异步转发用的主代理（池子里第一个）；未配置返回 None。
+
+    背景：上游风控会按出口 IP 拦截（2026-12-24 起，云服务器 IP TLS 能握手但
+    HTTP 请求被静默断开）。配能通芝麻的代理即可穿透；不配置时行为与原来
+    完全一致。支持 ``http://`` / ``https://``；socks 需要 extra 依赖
+    ``httpx[socks]``。
+    """
+    pool = _proxy_pool()
+    return pool[0] if pool else None
+
+
+def _pick_proxy() -> str | None:
+    """同步调用（发码/登录/Token 校验/续期）每次取一个出口：多代理轮换。"""
+    pool = _proxy_pool()
+    if not pool:
+        return None
+    if len(pool) == 1:
+        return pool[0]
+    global _PROXY_CURSOR
+    with _PROXY_LOCK:
+        proxy = pool[_PROXY_CURSOR % len(pool)]
+        _PROXY_CURSOR += 1
+    return proxy
+
+
+_PROXY_LOCK = threading.Lock()
+_PROXY_CURSOR = 0
+_PROXY_ACLIENT: httpx.AsyncClient | None = None
+
+
+def _entry_client(client: httpx.AsyncClient | None = None) -> httpx.AsyncClient:
+    """异步入口统一走这里：配置了代理就忽略共享连接池，改用代理专用客户端。"""
+    global _PROXY_ACLIENT
+    proxy = _proxy()
+    if not proxy:
+        if client is None:
+            raise ValueError("zhima async call requires client= when no proxy configured")
+        return client
+    if _PROXY_ACLIENT is None or _PROXY_ACLIENT.is_closed:
+        _PROXY_ACLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=20.0),
+            proxy=proxy,
+            trust_env=False,
+            http2=_HTTP2,
+        )
+    return _PROXY_ACLIENT
+
+
+def _fingerprint(key: str | None) -> dict[str, str]:
+    """按账号稳定哈希取一套浏览器指纹（同账号永远同指纹，异账号散开）。"""
+    if not key:
+        return _FINGERPRINTS[0]
+    digest = int(hashlib.sha256(str(key).encode("utf-8")).hexdigest(), 16)
+    return _FINGERPRINTS[digest % len(_FINGERPRINTS)]
+
+
+def _account_key(record: dict[str, Any] | None) -> str | None:
+    if not record:
+        return None
+    return str(record.get("uid") or record.get("refresh_token") or "") or None
+
+
+# --------------------------------------------------------------------------- #
+# Cookie 会话完整性：真浏览器调 API 前必然先打开过页面（拿到 WAF/会话
+# cookie）。这里定期以「页面导航」姿态访问官网，把 cookie 收进共享罐，
+# 之后所有请求（同步 curl_cffi / 异步 httpx）统一带上。
+# --------------------------------------------------------------------------- #
+_COOKIE_LOCK = threading.Lock()
+_COOKIES: dict[str, str] = {}
+_COOKIES_AT = 0.0
+_COOKIE_FAIL_AT = 0.0
+_COOKIE_TTL = 40 * 60
+_AIO_COOKIE_LOCK = asyncio.Lock()
+
+
+def _warm_enabled() -> bool:
+    return os.environ.get("HUB_ZHIMA_WARMUP", "1") != "0"
+
+
+def _cookie_header() -> str | None:
+    with _COOKIE_LOCK:
+        if not _COOKIES:
+            return None
+        return "; ".join(f"{key}={value}" for key, value in sorted(_COOKIES.items()))
+
+
+def _warm_cookies_once() -> dict[str, str]:
+    nav = _headers(
+        {
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,image/apng,*/*;q=0.8,"
+                "application/signed-exchange;v=b3;q=0.7"
+            ),
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1",
+        }
+    )
+    # 页面导航不带旧 API 会话头。
+    nav.pop("Cookie", None)
+    nav.pop("Referer", None)
+    with _client(20.0) as client:
+        response = client.get(_url("/copilot/index.html"), headers=nav, timeout=20.0)
+    pairs = zhima_http.cookie_pairs(response)
+    if not pairs:
+        # 兜底：直接从 Set-Cookie 头解析（上游偶尔不发到 jar 里）。
+        for chunk in (response.headers.get("set-cookie") or "").split(","):
+            if "=" in chunk:
+                name, _, value = chunk.strip().partition("=")
+                name = name.split(";")[0].strip()
+                if name and not name.startswith(("expires", "path", "domain")):
+                    pairs[name] = value.split(";")[0].strip()
+    return pairs
+
+
+def _ensure_cookies() -> None:
+    """同步预热：失效/未热时访问一次官网页面；失败 10 分钟内不重试。"""
+    global _COOKIES, _COOKIES_AT, _COOKIE_FAIL_AT
+    if not _warm_enabled():
+        return
+    now = time.time()
+    with _COOKIE_LOCK:
+        if _COOKIES and now - _COOKIES_AT < _COOKIE_TTL:
+            return
+        if now - _COOKIE_FAIL_AT < 600:
+            return
+        _COOKIE_FAIL_AT = now
+    try:
+        jar = _warm_cookies_once()
+    except Exception:  # noqa: BLE001 - 预热是 best-effort，绝不阻塞业务
+        return
+    if jar:
+        with _COOKIE_LOCK:
+            _COOKIES = jar
+            _COOKIES_AT = time.time()
+            _COOKIE_FAIL_AT = 0.0
+
+
+async def _ensure_cookies_async() -> None:
+    global _COOKIES, _COOKIES_AT, _COOKIE_FAIL_AT
+    if not _warm_enabled():
+        return
+    now = time.time()
+    async with _AIO_COOKIE_LOCK:
+        with _COOKIE_LOCK:
+            fresh = _COOKIES and now - _COOKIES_AT < _COOKIE_TTL
+            failed_recently = now - _COOKIE_FAIL_AT < 600
+        if fresh or failed_recently:
+            return
+        with _COOKIE_LOCK:
+            _COOKIE_FAIL_AT = time.time()
+        try:
+            jar = await asyncio.to_thread(_warm_cookies_once)
+        except Exception:  # noqa: BLE001
+            return
+        if jar:
+            with _COOKIE_LOCK:
+                _COOKIES = jar
+                _COOKIES_AT = time.time()
+                _COOKIE_FAIL_AT = 0.0
+
+
+# --------------------------------------------------------------------------- #
+# 行为去规律化：同一账号的聊天请求强制最小间隔 + 随机抖动，避免多账号
+# 同毫秒齐射同一接口（机器人特征）。
+# --------------------------------------------------------------------------- #
+_CHAT_GATE_LOCK = threading.Lock()
+_CHAT_LAST: dict[str, float] = {}
+CHAT_MIN_GAP_SECONDS = 0.4
+
+
+def _gate_wait(token: str) -> float:
+    with _CHAT_GATE_LOCK:
+        last = _CHAT_LAST.get(token, 0.0)
+        now = time.monotonic()
+        wait = last + CHAT_MIN_GAP_SECONDS - now
+        _CHAT_LAST[token] = max(now, last + CHAT_MIN_GAP_SECONDS)
+        if len(_CHAT_LAST) > 512:
+            _CHAT_LAST.clear()
+    return max(0.0, wait)
+
+
+def _chat_gate_sync(token: str) -> None:
+    wait = _gate_wait(token)
+    if wait > 0:
+        time.sleep(wait + random.uniform(0.0, 0.15))
+
+
+async def _chat_gate_async(token: str) -> None:
+    wait = _gate_wait(token)
+    if wait > 0:
+        await asyncio.sleep(wait + random.uniform(0.0, 0.15))
+
+
+def _waf_hit(text: str) -> bool:
+    """上游 WAF 挑战页特征（华为云 acw 系列 / 通用验证码页）。"""
+    snippet = (text or "")[:4000].lower()
+    if "acw_sc__v2" in snippet:
+        return True
+    return "<html" in snippet and "captcha" in snippet
+
+
+def _waf_error() -> ZhimaError:
+    return ZhimaError(503, "芝麻上游弹出防护验证（WAF），已暂停，稍后自动重试", kind="transient")
+
+
 def _client(
-    timeout: float = 120.0, transport: httpx.BaseTransport | None = None
-) -> httpx.Client:
+    timeout: float = 120.0,
+    transport: httpx.BaseTransport | None = None,
+    *,
+    key: str | None = None,
+):
+    """测试注入 MockTransport 时保持原语义；生产优先 curl_cffi（Chrome TLS 指纹）。"""
+    if transport is not None:
+        return httpx.Client(
+            timeout=httpx.Timeout(timeout, connect=20.0),
+            transport=transport,
+            trust_env=False,
+        )
+    if zhima_http.CURL:
+        return zhima_http.CffiClient(
+            timeout=timeout,
+            proxy=_pick_proxy(),
+            impersonate=_fingerprint(key)["impersonate"],
+        )
     return httpx.Client(
         timeout=httpx.Timeout(timeout, connect=20.0),
-        transport=transport,
         trust_env=False,
+        proxy=_pick_proxy(),
+        http2=_HTTP2,
     )
 
 
-def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+def _headers(
+    extra: dict[str, str] | None = None, fp: dict[str, str] | None = None
+) -> dict[str, str]:
+    """对齐芝麻官网浏览器客户端的请求头（含每账号指纹 + 会话 cookie）。
+
+    官网前端（_hetu bundle）是标准 axios 页面：Accept 默认
+    ``application/json, text/plain, */*``，自定义头只有 ``appcode: hetu``，
+    其余 UA / sec-ch-ua / Sec-Fetch / Accept-Language / gzip 都是浏览器自动带
+    的。UA 与 sec-ch-ua 由 ``fp`` 决定并保证版本配套；同步请求的 TLS
+    impersonate 目标与 ``fp`` 同源（JA3 与 UA 一致）。
+    """
+    fp = fp or _FINGERPRINTS[0]
     headers = {
-        "User-Agent": UA,
-        "Accept": "application/json, text/event-stream, */*",
-        "Accept-Encoding": "identity",
+        "User-Agent": fp["ua"],
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept-Encoding": ACCEPT_ENCODING,
+        "sec-ch-ua": fp["sec_ch_ua"],
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
         "appcode": APPCODE,
         "Origin": "https://zhima.taiji.com.cn",
         "Referer": BASE + "/copilot/index.html",
     }
+    cookie = _cookie_header()
+    if cookie:
+        headers["Cookie"] = cookie
     if extra:
         headers.update(extra)
     return headers
@@ -94,18 +394,43 @@ def send_sms(phone: str) -> str | None:
     phone = (phone or "").strip()
     if not re.fullmatch(r"1\d{10}", phone):
         raise ZhimaError(400, "手机号格式不对，需要 11 位中国大陆号码", kind="input")
-    with _client(30.0) as client:
+    _ensure_cookies()
+    with _client(30.0, key=phone) as client:
         try:
             response = client.get(
                 _url("/system/login/sms/code"),
                 params={"templateCode": SMS_TEMPLATE_LOGIN, "cellphone": phone},
-                headers=_headers(),
+                headers=_headers(
+                    {"Referer": BASE + "/account/index.html"}, _fingerprint(phone)
+                ),
             )
         except httpx.HTTPError as exc:
             raise ZhimaError(502, f"发送验证码失败：{exc!r}") from exc
     text = response.text or ""
+    if _waf_hit(text):
+        raise _waf_error()
     if response.status_code != 200:
         raise ZhimaError(response.status_code, f"上游拒绝发送验证码（HTTP {response.status_code}）")
+    # 芝麻上游把业务失败包在 HTTP 200 里（status=error / code!=200），
+    # 以前只按 HTTP 状态码判断，会把「云通信流控」等真实错误当成发送成功，
+    # 前端随后显示「服务不可用」。这里把上游 message 原样透出。
+    body: Any = None
+    try:
+        body = json.loads(text)
+    except ValueError:
+        pass
+    if isinstance(body, dict):
+        upstream_code = body.get("code")
+        status_text = str(body.get("status") or "").lower()
+        # 芝麻不同接口的成功码并不统一：短信接口常见 code=0，
+        # 旧网关/部分环境也会返回 code=200；只有明确 error 状态或
+        # 明确的非成功业务码才算失败，不能把 code=0 的成功响应误判为不可用。
+        success_codes = {None, 0, "0", 200, "200"}
+        if status_text in {"error", "fail", "failed"} or (
+            upstream_code not in success_codes and upstream_code is not None
+        ):
+            message = str(body.get("message") or body.get("msg") or "").strip()
+            raise ZhimaError(502, f"芝麻上游发送验证码失败：{message or text[:160]}")
     match = re.search(r'"(?:captchaId|codeId|smsId|verifyId|uuid|bizId)"\s*:\s*"([^"]+)"', text)
     return match.group(1) if match else None
 
@@ -166,9 +491,16 @@ def login(phone: str, code: str, captcha_id: str | None = None) -> dict[str, Any
         "loginType": 2,
         "appcode": APPCODE,
     }
-    with _client(60.0) as client:
+    _ensure_cookies()
+    with _client(60.0, key=phone) as client:
         try:
-            response = client.post(_url("/system/login"), json=payload, headers=_headers())
+            response = client.post(
+                _url("/system/login"),
+                json=payload,
+                headers=_headers(
+                    {"Referer": BASE + "/account/index.html"}, _fingerprint(phone)
+                ),
+            )
         except httpx.HTTPError as exc:
             raise ZhimaError(502, f"登录请求失败：{exc!r}") from exc
     text = response.text or ""
@@ -181,7 +513,18 @@ def login(phone: str, code: str, captcha_id: str | None = None) -> dict[str, Any
     try:
         body = json.loads(text)
     except ValueError as exc:
+        if _waf_hit(text):
+            raise _waf_error() from exc
         raise ZhimaError(502, "登录响应不是 JSON，上游可能改了协议", kind="protocol") from exc
+    if isinstance(body, dict):
+        upstream_code = body.get("code")
+        status_text = str(body.get("status") or "").lower()
+        success_codes = {None, 0, "0", 200, "200"}
+        if status_text in {"error", "fail", "failed"} or (
+            upstream_code not in success_codes and upstream_code is not None
+        ):
+            message = str(body.get("message") or body.get("msg") or "").strip()
+            raise ZhimaError(401, f"登录被拒绝：{message or text[:160]}", kind="auth")
     access, refresh = _find_tokens(body)
     if not access:
         message = body.get("message") if isinstance(body, dict) else None
@@ -197,31 +540,93 @@ def login(phone: str, code: str, captcha_id: str | None = None) -> dict[str, Any
     }
 
 
+def _refresh_auth_error(message: str) -> bool:
+    """HTTP 200 业务错误里，哪些措辞明确说明 refreshToken 已失效。"""
+    text = (message or "").lower()
+    return any(
+        key in text
+        for key in (
+            "token",
+            "登录",
+            "过期",
+            "失效",
+            "无效",
+            "不存在",
+            "未授权",
+            "凭证",
+            "会话",
+            "expired",
+            "invalid",
+            "unauthorized",
+            "relogin",
+            "re-login",
+        )
+    )
+
+
 def refresh(
     record: dict[str, Any], *, transport: httpx.BaseTransport | None = None
 ) -> dict[str, Any] | None:
-    """用 refresh_token 续期；成功返回新凭据，失败返回 None。"""
+    """用 refresh_token 续期；成功返回新凭据。
+
+    明确被上游拒绝（401/403 或业务错误说明 refreshToken 失效）时返回 None；
+    连接中断、超时、5xx/429、响应缺字段等暂时性故障抛出 ``ZhimaError``
+    (``kind="transient"``)，调用方应保留原凭据并退避重试，不能把账号置为过期。
+    """
     token = str(record.get("refresh_token") or "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:]
     if not token:
         return None
-    with _client(45.0, transport) as client:
+    transient: str | None = None
+    if transport is None:
+        _ensure_cookies()
+    with _client(45.0, transport, key=_account_key(record)) as client:
         for endpoint in REFRESH_ENDPOINTS:
             try:
                 response = client.post(
-                    _url(endpoint), json={"refreshToken": token}, headers=_headers()
+                    _url(endpoint),
+                    json={"refreshToken": token},
+                    headers=_headers(
+                        {"Referer": BASE + "/account/index.html"},
+                        _fingerprint(_account_key(record)),
+                    ),
                 )
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
+                transient = f"芝麻续期连接中断（{type(exc).__name__}），稍后自动重试"
                 continue
             if response.status_code != 200:
+                if response.status_code == 429 or response.status_code >= 500:
+                    transient = (
+                        f"芝麻续期接口暂时不可用（HTTP {response.status_code}），稍后自动重试"
+                    )
+                elif response.status_code == 404:
+                    transient = "芝麻续期接口路径异常（HTTP 404），稍后自动重试"
+                # 400/401/403：上游明确拒绝这次刷新，尝试下一个候选端点。
                 continue
             try:
                 body = response.json()
             except ValueError:
+                if _waf_hit(response.text):
+                    transient = "芝麻上游弹出防护验证（WAF），稍后自动重试"
+                    continue
+                transient = "芝麻续期响应格式异常，稍后自动重试"
                 continue
+            if isinstance(body, dict):
+                upstream_code = body.get("code")
+                status_text = str(body.get("status") or "").lower()
+                success_codes = {None, 0, "0", 200, "200"}
+                if status_text in {"error", "fail", "failed"} or (
+                    upstream_code not in success_codes and upstream_code is not None
+                ):
+                    message = str(body.get("message") or body.get("msg") or "").strip()
+                    if _refresh_auth_error(message):
+                        continue
+                    transient = "芝麻续期业务响应暂时异常，稍后自动重试"
+                    continue
             access, new_refresh = _find_tokens(body)
             if not access:
+                transient = "芝麻续期响应缺少登录令牌，稍后自动重试"
                 continue
             return {
                 "access_token": access,
@@ -232,6 +637,8 @@ def refresh(
                 "kind": record.get("kind") or "SMS",
                 "expires_at": _jwt_exp(access),
             }
+    if transient:
+        raise ZhimaError(503, transient, kind="transient")
     return None
 
 
@@ -239,15 +646,41 @@ def refresh(
 # 模型
 # --------------------------------------------------------------------------- #
 def model_alias(access_token: str) -> dict[str, str]:
-    """displayName -> 上游内部模型 id；缓存 60 秒。"""
+    """displayName -> 上游内部模型 id；缓存 10 分钟 + 陈旧兜底后台刷新。
+
+    模型清单极少变化，不该卡在聊天首字路径上：缓存过期但有旧值时，
+    立即返回旧值并起后台线程静默刷新；只有冷启动（从来没有缓存）才同步拉。
+    """
     with _ALIAS_LOCK:
         if _ALIAS["map"] and time.time() - _ALIAS["ts"] < _ALIAS_TTL:
             return dict(_ALIAS["map"])
+        stale = dict(_ALIAS["map"]) if _ALIAS["map"] else None
+
+    def _refresh() -> None:
+        try:
+            mapping = _fetch_alias_sync(access_token)
+            if mapping:
+                _store_alias(mapping)
+        except Exception:  # noqa: BLE001 - 后台刷新失败不影响已返回的旧值
+            pass
+
+    if stale is not None:
+        threading.Thread(target=_refresh, daemon=True).start()
+        return stale
+    mapping = _fetch_alias_sync(access_token)
+    if mapping:
+        _store_alias(mapping)
+        return dict(mapping)
+    with _ALIAS_LOCK:
+        return dict(_ALIAS["map"]) if _ALIAS["map"] else {}
+
+
+def _fetch_alias_sync(access_token: str) -> dict[str, str]:
     mapping: dict[str, str] = {}
-    with _client(30.0) as client:
+    with _client(30.0, key=access_token) as client:
         for endpoint in MODELS_ENDPOINTS:
             try:
-                response = client.get(_url(endpoint), headers=_headers(_auth(access_token)))
+                response = client.get(_url(endpoint), headers=_headers(_auth(access_token), _fingerprint(access_token)))
             except httpx.HTTPError:
                 continue
             if response.status_code != 200:
@@ -264,11 +697,13 @@ def model_alias(access_token: str) -> dict[str, str]:
                 mapping[str(item["id"])] = str(item["id"])
             if mapping:
                 break
-    if mapping:
-        with _ALIAS_LOCK:
-            _ALIAS["map"] = dict(mapping)
-            _ALIAS["ts"] = time.time()
     return mapping
+
+
+def _store_alias(mapping: dict[str, str]) -> None:
+    with _ALIAS_LOCK:
+        _ALIAS["map"] = dict(mapping)
+        _ALIAS["ts"] = time.time()
 
 
 def models(access_token: str) -> list[str]:
@@ -279,6 +714,94 @@ def models(access_token: str) -> list[str]:
         if name not in seen:
             seen.append(name)
     return seen
+
+
+def verify_token(access_token: str) -> list[str]:
+    """校验浏览器带来的 access token 是否仍然有效。
+
+    与 :func:`model_alias` 不同，这里每次都真实请求上游（不走 60 秒别名缓存），
+    避免「上一个有效 token 的缓存」把失效 token 误判成可用。401/403 抛
+    ``ZhimaError(kind="auth")``；网络异常抛 502；成功返回展示名模型清单。
+    """
+    last_status = 0
+    with _client(30.0, key=access_token) as client:
+        for endpoint in MODELS_ENDPOINTS:
+            try:
+                response = client.get(_url(endpoint), headers=_headers(_auth(access_token), _fingerprint(access_token)))
+            except httpx.HTTPError as exc:
+                raise ZhimaError(502, f"无法连接芝麻上游：{exc!r}") from exc
+            if response.status_code in (401, 403):
+                raise ZhimaError(
+                    response.status_code,
+                    "Token 无效或已过期，请重新从芝麻网页版复制",
+                    kind="auth",
+                )
+            if response.status_code != 200:
+                last_status = response.status_code
+                continue
+            try:
+                body = response.json()
+            except ValueError:
+                continue
+            names: list[str] = []
+            for item in body.get("data") or []:
+                if isinstance(item, dict) and item.get("displayName"):
+                    names.append(str(item["displayName"]))
+            if names:
+                return names
+    raise ZhimaError(502, f"Token 校验失败（上游 HTTP {last_status or '无响应'}）")
+
+
+def token_meta(access_token: str) -> dict[str, Any]:
+    """解码 JWT payload，取 uid/昵称与过期时间（只取字段，不返回原始 claims）。"""
+    parts = access_token.split(".")
+    claims: dict[str, Any] = {}
+    if len(parts) >= 2:
+        try:
+            raw = parts[1] + "=" * (-len(parts[1]) % 4)
+            data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")))
+            if isinstance(data, dict):
+                claims = data
+        except Exception:  # noqa: BLE001 - 不是 JWT 也照常走「无 uid」分支
+            claims = {}
+    uid: str | None = None
+    # 芝麻的实际 token 把业务字段放在嵌套的 data claim 里：
+    # {"sub": "<hash>", "data": {"appCode": "hetu", "userName": "<手机号>",
+    #  "userId": "<hash>"}, ...}。优先取嵌套里的手机号/登录名，再退回顶层。
+    data_claims = claims.get("data") if isinstance(claims.get("data"), dict) else {}
+    for key in ("userName", "loginName", "cellphone", "phone", "mobile"):
+        value = data_claims.get(key)
+        if isinstance(value, str) and value.strip():
+            uid = value.strip()
+            break
+    if uid is None:
+        for key in ("loginName", "cellphone", "phone", "mobile", "uid", "userId",
+                    "user_id", "username"):
+            value = claims.get(key)
+            if isinstance(value, str) and value.strip():
+                uid = value.strip()
+                break
+    if uid is None:
+        for key in ("userId", "uid", "user_id"):
+            value = data_claims.get(key)
+            if isinstance(value, str) and value.strip():
+                uid = value.strip()
+                break
+    if uid is None:
+        value = claims.get("sub")
+        if isinstance(value, str) and value.strip():
+            uid = value.strip()
+    nickname: str | None = None
+    for key in ("nickname", "nickName", "displayName", "name"):
+        value = claims.get(key)
+        if isinstance(value, str) and value.strip():
+            nickname = value.strip()
+            break
+    return {
+        "expires_at": _jwt_exp(access_token),
+        "uid": uid,
+        "nickname": nickname,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -355,22 +878,23 @@ def _vision_hint(message: str, model: str) -> ZhimaError | None:
 
 def _post_chat(access_token: str, body: dict[str, Any]) -> httpx.Response:
     """发对话请求；连接层错误重试一次（上游偶发 10054 断连，见 2026-12-18 实测）。"""
+    _chat_gate_sync(access_token)
     last: Exception | None = None
     for attempt in range(2):
-        client = _client(300.0)
+        client = _client(300.0, key=access_token)
         try:
             request = client.build_request(
                 "POST",
                 _url(CHAT_ENDPOINTS[0]),
                 json=body,
-                headers=_headers(_auth(access_token)),
+                headers=_headers(_auth(access_token), _fingerprint(access_token)),
             )
             return client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as exc:
             client.close()
             last = exc
             if attempt == 0:
-                time.sleep(0.8)
+                time.sleep(random.uniform(0.6, 1.4))
                 continue
             break
         except httpx.HTTPError as exc:
@@ -1023,7 +1547,7 @@ def _fetch_remote_image(url: str) -> tuple[str, bytes]:
     """公网图片自己下载后上传，别指望上游去取（它拒内网/自身地址）。"""
     with _client(30.0) as client:
         try:
-            response = client.get(url)
+            response = client.get(url, headers=_headers())
         except httpx.HTTPError:
             return _DEFAULT_IMAGE_MIME, b""
         if response.status_code != 200:
@@ -1110,7 +1634,7 @@ def collect_images(messages: list[Any]) -> tuple[str, list[tuple[str, str, bytes
 
 
 def _ai_headers(access_token: str) -> dict[str, str]:
-    headers = _headers(_auth(access_token))
+    headers = _headers(_auth(access_token), _fingerprint(access_token))
     headers["Content-Type"] = "application/json"
     return headers
 
@@ -1163,7 +1687,7 @@ def _ai_vision_stream(
     except Exception:  # noqa: BLE001
         mapping = {}
     model_id = mapping.get(model) or model
-    with _client(300.0) as client:
+    with _client(300.0, key=access_token) as client:
         headers = _ai_headers(access_token)
         try:
             created = client.post(
@@ -1192,7 +1716,7 @@ def _ai_vision_stream(
                     params={"sessionId": session_id},
                     data={"sessionId": session_id},
                     files={"file": (filename, blob, mime)},
-                    headers=_headers(_auth(access_token)),
+                    headers=_headers(_auth(access_token), _fingerprint(access_token)),
                 )
             except httpx.HTTPError as exc:
                 raise ZhimaError(502, f"图片上传芝麻失败：{exc!r}") from exc
@@ -1379,29 +1903,64 @@ async def arefresh(
     client: httpx.AsyncClient,
 ) -> dict[str, Any] | None:
     """Async refresh used by the gateway; same rotating-token contract as refresh()."""
+    if zhima_http.CURL:
+        # 异步续期同样走 Chrome TLS 指纹（curl_cffi），不依赖网关共享 httpx 池。
+        await _ensure_cookies_async()
+        client = zhima_http.AsyncCffiClient(
+            timeout=45.0,
+            proxy=_proxy(),
+            impersonate=_fingerprint(_account_key(record))["impersonate"],
+        )
+    else:
+        client = _entry_client(client)
     token = str(record.get("refresh_token") or "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:]
     if not token:
         return None
+    transient: str | None = None
     for endpoint in REFRESH_ENDPOINTS:
         try:
             response = await client.post(
                 _url(endpoint),
                 json={"refreshToken": token},
-                headers=_headers(),
+                headers=_headers(
+                    {"Referer": BASE + "/account/index.html"},
+                    _fingerprint(_account_key(record)),
+                ),
                 timeout=45.0,
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            transient = f"芝麻续期连接中断（{type(exc).__name__}），稍后自动重试"
             continue
         if response.status_code != 200:
+            if response.status_code == 429 or response.status_code >= 500:
+                transient = (
+                    f"芝麻续期接口暂时不可用（HTTP {response.status_code}），稍后自动重试"
+                )
+            elif response.status_code == 404:
+                transient = "芝麻续期接口路径异常（HTTP 404），稍后自动重试"
             continue
         try:
             body = response.json()
         except ValueError:
+            transient = "芝麻续期响应格式异常，稍后自动重试"
             continue
+        if isinstance(body, dict):
+            upstream_code = body.get("code")
+            status_text = str(body.get("status") or "").lower()
+            success_codes = {None, 0, "0", 200, "200"}
+            if status_text in {"error", "fail", "failed"} or (
+                upstream_code not in success_codes and upstream_code is not None
+            ):
+                message = str(body.get("message") or body.get("msg") or "").strip()
+                if _refresh_auth_error(message):
+                    continue
+                transient = "芝麻续期业务响应暂时异常，稍后自动重试"
+                continue
         access, new_refresh = _find_tokens(body)
         if not access:
+            transient = "芝麻续期响应缺少登录令牌，稍后自动重试"
             continue
         return {
             "access_token": access,
@@ -1412,22 +1971,61 @@ async def arefresh(
             "kind": record.get("kind") or "SMS",
             "expires_at": _jwt_exp(access),
         }
+    if transient:
+        raise ZhimaError(503, transient, kind="transient")
     return None
 
 
 async def amodel_alias(
     access_token: str, *, client: httpx.AsyncClient
 ) -> dict[str, str]:
-    """Async displayName -> internal model id lookup with the same 60s cache."""
+    """Async displayName -> internal model id；10 分钟缓存 + 陈旧兜底后台刷新。
+
+    聊天首字路径上绝不排队等模型清单：缓存过期但有旧值时立即返回，
+    并用后台任务静默刷新（同一 client 只允许一个在途刷新）。
+    """
     with _ALIAS_LOCK:
         if _ALIAS["map"] and time.time() - _ALIAS["ts"] < _ALIAS_TTL:
             return dict(_ALIAS["map"])
+        stale = dict(_ALIAS["map"]) if _ALIAS["map"] else None
+
+    if stale is not None:
+        marker = id(client)
+        if marker not in _ALIAS_REFRESHING:
+            _ALIAS_REFRESHING.add(marker)
+
+            async def _refresh() -> None:
+                try:
+                    mapping = await _fetch_alias_async(access_token, client=client)
+                    if mapping:
+                        _store_alias(mapping)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    _ALIAS_REFRESHING.discard(marker)
+
+            try:
+                asyncio.get_running_loop().create_task(_refresh())
+            except RuntimeError:
+                _ALIAS_REFRESHING.discard(marker)
+        return stale
+    mapping = await _fetch_alias_async(access_token, client=client)
+    if mapping:
+        _store_alias(mapping)
+        return dict(mapping)
+    with _ALIAS_LOCK:
+        return dict(_ALIAS["map"]) if _ALIAS["map"] else {}
+
+
+async def _fetch_alias_async(
+    access_token: str, *, client: httpx.AsyncClient
+) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for endpoint in MODELS_ENDPOINTS:
         try:
             response = await client.get(
                 _url(endpoint),
-                headers=_headers(_auth(access_token)),
+                headers=_headers(_auth(access_token), _fingerprint(access_token)),
                 timeout=30.0,
             )
         except httpx.HTTPError:
@@ -1446,10 +2044,6 @@ async def amodel_alias(
             mapping[str(item["id"])] = str(item["id"])
         if mapping:
             break
-    if mapping:
-        with _ALIAS_LOCK:
-            _ALIAS["map"] = dict(mapping)
-            _ALIAS["ts"] = time.time()
     return mapping
 
 
@@ -1481,6 +2075,7 @@ async def _apost_chat(
     client: httpx.AsyncClient,
 ) -> httpx.Response:
     """Async chat request with the same one-time connection retry as _post_chat."""
+    await _chat_gate_async(access_token)
     last: Exception | None = None
     for attempt in range(2):
         try:
@@ -1488,13 +2083,13 @@ async def _apost_chat(
                 "POST",
                 _url(CHAT_ENDPOINTS[0]),
                 json=body,
-                headers=_headers(_auth(access_token)),
+                headers=_headers(_auth(access_token), _fingerprint(access_token)),
             )
             return await client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as exc:
             last = exc
             if attempt == 0:
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(random.uniform(0.6, 1.4))
                 continue
             break
         except httpx.HTTPError as exc:
@@ -1600,7 +2195,7 @@ async def _ai_avision_stream(
                     params={"sessionId": session_id},
                     data={"sessionId": session_id},
                     files={"file": (filename, blob, mime)},
-                    headers=_headers(_auth(access_token)),
+                    headers=_headers(_auth(access_token), _fingerprint(access_token)),
                 )
             except httpx.HTTPError as exc:
                 raise ZhimaError(502, f"图片上传芝麻失败：{exc!r}") from exc
@@ -2137,6 +2732,9 @@ async def astream(
     client: httpx.AsyncClient,
 ) -> AsyncIterator[bytes]:
     """Async streaming forward preserving the sync stream() wire semantics."""
+    await _ensure_cookies_async()
+    await _chat_gate_async(access_token)
+    client = _entry_client(client)
     requested = str(body.get("model") or "")
     prompt, images = await acollect_images(body.get("messages") or [], client=client)
     vision_usage: dict[str, int] = {}
@@ -2191,6 +2789,9 @@ async def achat(
     client: httpx.AsyncClient,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Async non-streaming path: read upstream SSE and assemble OpenAI JSON."""
+    await _ensure_cookies_async()
+    await _chat_gate_async(access_token)
+    client = _entry_client(client)
     requested = str(body.get("model") or "")
     prompt, images = await acollect_images(body.get("messages") or [], client=client)
     vision_usage: dict[str, int] = {}

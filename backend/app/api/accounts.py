@@ -415,7 +415,11 @@ def refresh_account_token(
     if result.outcome == "AUTH_REQUIRED":
         raise ApiError("AUTH_REQUIRED", "refreshToken 缺失或已失效，需要重新登录", 409)
     if result.outcome == "RETRY_WAIT":
-        raise ApiError("CONTRACT_NOT_VERIFIED", "上游暂时不可用，请稍后重试", 503)
+        raise ApiError(
+            "UPSTREAM",
+            result.safe_reason or "上游暂时不可用，请稍后重试",
+            503,
+        )
     raise ApiError("REFRESH_FAILED", "续期失败，请重新登录或人工处理", 502)
 
 

@@ -1,4 +1,7 @@
-# 服务器部署：62.234.114.23:8898（Docker）
+# 服务器部署：62.234.154.114:8898（Docker）
+
+> 2026-12-24：公网 IP 由 62.234.114.23 换为 62.234.154.114（芝麻风控拦旧出口 IP 后换 IP 重生）。
+> `HUB_PUBLIC_ORIGIN` 与部署脚本目标已同步更新。
 
 2026-12-18 由额度总控部署并验证。
 
@@ -51,7 +54,7 @@ curl -s http://127.0.0.1:8898/health/ready
 | `HUB_KEY_FILE` | `/secrets/hub_key` | 凭据加密密钥；**丢了等于所有账号凭据失效**，需备份 |
 | `HUB_STATIC_DIR` | `/app/static` | 前端产物 |
 | `HUB_COOKIE_SECURE` | `false` | 无 HTTPS，必须 false |
-| `HUB_PUBLIC_ORIGIN` | `http://62.234.114.23:8898` | CSRF/CORS 同源基准 |
+| `HUB_PUBLIC_ORIGIN` | `http://62.234.154.114:8898` | CSRF/CORS 同源基准 |
 | `HUB_LIVE_ENABLED` | `true` | 真实平台调用总开关 |
 | `HUB_SCHEDULER_ENABLED` | `true` | 每日签到排程 |
 

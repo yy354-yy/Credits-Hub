@@ -78,6 +78,25 @@ def _refresh_transport(*, access=None, refresh="new-refresh-token", status=200, 
     return httpx.MockTransport(handler)
 
 
+def test_refresh_ignores_http200_business_error(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 0, "status": "error", "message": "refresh token expired"},
+        )
+
+    monkeypatch.setattr(zhima_lane, "_client", lambda timeout=120.0, transport=None, **kwargs:
+                        httpx.Client(transport=httpx.MockTransport(handler)))
+    assert zhima_lane.refresh(_record()) is None
+
+
+def _network_transport():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection reset", request=request)
+
+    return httpx.MockTransport(handler)
+
+
 def _gateway_client(settings, db: Database):
     user_id = users.create_user(db, "zm-gw", "password123")
     key = users.issue_key(db, user_id, "zhima-test", channels="zhima")
@@ -179,6 +198,87 @@ class TestScheduledZhimaRefresh:
         assert payload["auth_status"] == "EXPIRED"
         assert payload["last_probe_result"]["outcome"] == "AUTH_REQUIRED"
         assert "手机号" in (payload["last_probe_result"]["safe_reason"] or "")
+
+    def test_transient_network_failure_keeps_valid_and_backs_off(self, settings):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=60))
+        moment = now_ts()
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            now=moment,
+            force=True,
+            transport=_network_transport(),
+        ) == 0
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            outbox = conn.execute(
+                "SELECT kind FROM notification_outbox"
+            ).fetchall()
+            state = repo.get_setting(
+                conn, "auth_refresh_backoff:" + account["id"]
+            )
+        assert after["auth_status"] == "VALID"
+        assert int(row["version"]) == 1
+        assert not outbox
+        assert state == {"attempts": 1, "next_at": moment + 1800}
+
+        new_access = _jwt(now_ts() + 7200)
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            now=moment + 1801,
+            force=True,
+            transport=_refresh_transport(access=new_access),
+        ) == 1
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            loaded = credentials.load_cli_auth(conn, cipher, account)
+            state = repo.get_setting(
+                conn, "auth_refresh_backoff:" + account["id"]
+            )
+        assert after["auth_status"] == "VALID"
+        assert loaded["access_token"] == new_access
+        assert state is None
+
+    def test_upstream_5xx_keeps_valid_and_backs_off(self, settings):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=60))
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=_refresh_transport(status=503),
+        ) == 0
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+        assert after["auth_status"] == "VALID"
+        assert int(row["version"]) == 1
+        assert probe is None
+
+    def test_business_busy_response_keeps_valid(self, settings):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=60))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"code": 500, "status": "error", "message": "系统繁忙"},
+            )
+
+        assert keepalive.maybe_run(
+            db,
+            settings,
+            cipher,
+            force=True,
+            transport=httpx.MockTransport(handler),
+        ) == 0
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+        assert after["auth_status"] == "VALID"
 
     def test_outside_24h_window_is_skipped(self, settings):
         db, cipher, account = _setup_zhima(settings, _record(expires_in=10 * 86400))
@@ -360,6 +460,33 @@ class TestScheduledZhimaRefresh:
         assert probe is not None and "手机号" in (probe["safe_reason"] or "")
 
 
+    def test_manual_refresh_transient_failure_keeps_valid(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+
+        def transient(record, **kwargs):
+            raise zhima_lane.ZhimaError(
+                503, "芝麻续期连接中断，稍后自动重试", kind="transient"
+            )
+
+        monkeypatch.setattr(zhima_lane, "refresh", transient)
+        client = make_client(settings)
+        login(client)
+        response = client.post(
+            f"/api/v1/accounts/{account['id']}/token/refresh",
+            headers=auth_headers(client),
+        )
+        assert response.status_code == 503
+        assert response.json()["code"] == "UPSTREAM"
+        assert "稍后自动重试" in response.json()["message"]
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+        assert after["auth_status"] == "VALID"
+        assert int(row["version"]) == 1
+        assert probe is None
+
+
 def _ok_chat(token, body):
     return (
         {
@@ -487,6 +614,38 @@ class TestGatewayZhimaRefreshRetry:
             row = repo.get_credential(conn, account["id"])
         assert after["auth_status"] == "EXPIRED"
         assert int(row["version"]) == 1
+
+    def test_refresh_transient_failure_on_401_keeps_valid(self, settings, monkeypatch):
+        db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))
+
+        async def fake_chat(token, body, *, client=None):
+            raise zhima_lane.ZhimaError(401, "芝麻会话已过期，请重新用手机号登录", kind="auth")
+
+        async def fake_refresh(record, *, client=None):
+            raise zhima_lane.ZhimaError(
+                503, "芝麻续期连接中断（ReadError），稍后自动重试", kind="transient"
+            )
+
+        monkeypatch.setattr(zhima_lane, "achat", fake_chat)
+        monkeypatch.setattr(zhima_lane, "arefresh", fake_refresh)
+        with _gateway_client(settings, db) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "zhima/deepseek-v4.1-flash",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        assert response.status_code == 503
+        assert response.json()["error"]["type"] == "UPSTREAM"
+        assert "稍后自动重试" in response.json()["error"]["message"]
+        with db.read() as conn:
+            after = repo.get_account(conn, account["id"])
+            row = repo.get_credential(conn, account["id"])
+            probe = credentials.probe_record(conn, account["id"])
+        assert after["auth_status"] == "VALID"
+        assert int(row["version"]) == 1
+        assert probe is None
 
     def test_stream_401_refreshes_and_retries_success(self, settings, monkeypatch):
         db, cipher, account = _setup_zhima(settings, _record(expires_in=-60))

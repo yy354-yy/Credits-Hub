@@ -89,11 +89,12 @@ docker create --name "$NAME" \
   -e HUB_DB_PATH=/data/hub.db \
   -e HUB_KEY_FILE=/secrets/hub_key \
   -e HUB_STATIC_DIR=/app/static \
-  -e HUB_PUBLIC_ORIGIN="http://62.234.114.23:$PORT" \
+  -e HUB_PUBLIC_ORIGIN="http://62.234.154.114:$PORT" \
   -e HUB_COOKIE_SECURE=false \
   -e HUB_LIVE_ENABLED=true \
   -e HUB_SCHEDULER_ENABLED=true \
   -e HUB_EXECUTOR_CONCURRENCY=4 \
+  -e HUB_ZHIMA_PROXY="${HUB_ZHIMA_PROXY:-}" \
   -e TZ=Asia/Shanghai \
   ai-credits-hub:local
 
@@ -114,4 +115,4 @@ docker ps --filter "name=$NAME" --format '{{.Names}} {{.Status}} {{.Ports}}'
 echo "health:"
 curl -s "http://127.0.0.1:$PORT/health/ready" || true
 echo
-echo "done: http://62.234.114.23:$PORT  (systemctl status hub | journalctl -u hub)"
+echo "done: http://62.234.154.114:$PORT  (systemctl status hub | journalctl -u hub)"
