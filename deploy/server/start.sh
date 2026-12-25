@@ -94,7 +94,7 @@ docker create --name "$NAME" \
   -e HUB_LIVE_ENABLED=true \
   -e HUB_SCHEDULER_ENABLED=true \
   -e HUB_EXECUTOR_CONCURRENCY=4 \
-  -e HUB_ZHIMA_PROXY="${HUB_ZHIMA_PROXY:-http://172.17.0.1:7890}" \
+  -e HUB_ZHIMA_PROXY="${HUB_ZHIMA_PROXY:-http://172.17.0.1:17890}" \
   -e TZ=Asia/Shanghai \
   ai-credits-hub:local
 
