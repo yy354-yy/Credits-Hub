@@ -185,6 +185,10 @@ def password_login(request: Request, body: PasswordBody, auth: AuthContext = Dep
     except provider_login._BindError as exc:
         raise ApiError('ZHIMA_PASSWORD', exc.reason, 409) from None
     with db.write() as conn:
+        # 密码登录在上游已实际验证（登录+资料获取成功），直接置 VALID，
+        # 不留 REVIEW 等校验探针——避免账号卡在「校验中」。
+        repo.update_account(conn, account['id'], auth_status='VALID')
+        credentials.clear_probe(conn, account['id'])
         repo.audit(conn, 'zhima.password.login', account['id'], '芝麻密码登录成功', actor=auth.username)
     return {'account_id': account['id'], 'label': account['label'], 'auth_status': 'VALID',
             'reminder': reminder}
